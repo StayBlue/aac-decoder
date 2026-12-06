@@ -482,7 +482,11 @@ fn read_fill_element(r: &mut BitReader<'_>, after: usize) -> Result<Option<SbrPa
     // as does Table 4.13 of ISO/IEC 14496-3; but clause 8.7.2, and clause
     // 4.5.2.1.5.3 of ISO/IEC 14496-3, say that `count` "is incremented with
     // the value of esc_count if count equals 15", one more. The tables'
-    // is taken.
+    // is taken. Settled by decoding with ffmpeg and FAAD2 (black box), in
+    // chelys: both decode streams whose SBR payloads take esc_count so, and
+    // the band SBR reconstructs from them at the original's energies;
+    // chelys's conformance test
+    // `ffmpeg_and_faad_read_the_escaped_length_of_sbr_payloads`.
     let mut cnt = r.read(4)? as usize; // count
     if cnt == 15 {
         // cnt += esc_count - 1, from a count of 15: never below 14.
