@@ -20,6 +20,11 @@ impl<'a> BitReader<'a> {
         Self { data, position: 0 }
     }
 
+    /// The bits read, from the start of the slice.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
     /// The bits not yet read.
     pub fn remaining(&self) -> usize {
         8 * self.data.len() - self.position

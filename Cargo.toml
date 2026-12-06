@@ -6,3 +6,12 @@ rust-version = "1.85"
 license = "MIT"
 
 [dependencies]
+
+[features]
+# `aac_decoder::internals`, for the crate's tests and fuzz targets. Not part
+# of the stable API.
+unstable = []
+
+[dev-dependencies]
+# The crate's own tests read its internals.
+aac-decoder = { path = ".", features = ["unstable"] }

@@ -170,6 +170,8 @@ impl Header {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
     header: Header,
+    /// The bytes of the frame.
+    data: &'a [u8],
     blocks: RawDataBlocks<'a>,
 }
 
@@ -278,7 +280,11 @@ impl<'a> Frame<'a> {
                 RawDataBlocks::Delimited(delimited)
             }
         };
-        Ok(Self { header, blocks })
+        Ok(Self {
+            header,
+            data: frame,
+            blocks,
+        })
     }
 
     pub fn header(&self) -> &Header {
@@ -287,6 +293,11 @@ impl<'a> Frame<'a> {
 
     pub fn raw_data_blocks(&self) -> &RawDataBlocks<'a> {
         &self.blocks
+    }
+
+    /// The bytes of `adts_fixed_header()` and `adts_variable_header()`.
+    pub(crate) fn header_bytes(&self) -> &'a [u8] {
+        &self.data[..HEADER_LEN]
     }
 }
 

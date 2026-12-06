@@ -25,9 +25,31 @@ mod bitstream;
 mod channel_configuration;
 mod crc;
 mod error;
+// The parts that only `internals` reads until a decoder reads them.
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
+mod huffman;
 mod program_config;
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
+mod raw_data_block;
 mod sampling_frequency;
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
+mod scalefactor_bands;
 
 pub use audio_specific_config::{AudioSpecificConfig, Ps, Sbr};
 pub use error::{Error, Invalid, Unsupported};
 pub use program_config::{ChannelElement, ProgramConfig};
+
+/// The decoder's parts, for its tests and fuzz targets. Not part of the
+/// stable API.
+#[cfg(feature = "unstable")]
+#[doc(hidden)]
+pub mod internals {
+    pub use crate::raw_data_block::ics::{
+        ChannelStream, Codebook, IcsInfo, Tns, TnsFilter, TnsWindow, WindowSequence, WindowShape,
+    };
+    pub use crate::raw_data_block::{
+        ChannelPair, Config, CouplingChannel, CouplingTarget, Element, GainList, MsMask,
+        RawDataBlock, SbrPayload, adts_blocks,
+    };
+    pub use crate::sampling_frequency::SamplingFrequency;
+}

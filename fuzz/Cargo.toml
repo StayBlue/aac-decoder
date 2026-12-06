@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 
 [dependencies.aac-decoder]
 path = ".."
+features = ["unstable"]
 
 [[bin]]
 name = "adts"
@@ -23,6 +24,13 @@ bench = false
 [[bin]]
 name = "audio_specific_config"
 path = "fuzz_targets/audio_specific_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_data_block"
+path = "fuzz_targets/raw_data_block.rs"
 test = false
 doc = false
 bench = false

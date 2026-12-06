@@ -1,12 +1,13 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! Reads ADTS frames from any data, resynchronizing after each error as a
-//! stream does.
+//! Reads ADTS frames and their `raw_data_block()`s from any data,
+//! resynchronizing after each error as a stream does.
 
 #![no_main]
 
 use aac_decoder::adts::{self, Frame, RawDataBlocks};
+use aac_decoder::internals::adts_blocks;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -21,6 +22,9 @@ fuzz_target!(|data: &[u8]| {
                     RawDataBlocks::Contiguous { data, .. } => data.len(),
                 };
                 assert!(blocks < len);
+                if let Ok(read) = adts_blocks(&frame) {
+                    assert!(read.iter().map(|block| block.len).sum::<usize>() <= blocks);
+                }
                 rest = &rest[len..];
             }
             Err(_) => match adts::resync(rest) {

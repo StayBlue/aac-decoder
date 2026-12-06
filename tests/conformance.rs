@@ -15,7 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use aac_decoder::adts::{self, Frame};
+use aac_decoder::adts::{self, Frame, RawDataBlocks};
+use aac_decoder::internals::{Config, RawDataBlock, SamplingFrequency, adts_blocks};
 use aac_decoder::{AudioSpecificConfig, Error, Ps, Sbr, Unsupported};
 
 fn annex() -> PathBuf {
@@ -104,9 +105,43 @@ fn adts_sequences_are_read_to_their_end() {
     eprintln!("skipped: {skipped:#?}");
 }
 
+/// Every `raw_data_block()` of every ADTS sequence of AAC LC is read to the
+/// end of the frame, and the CRC of each protected frame matches.
+#[test]
+#[ignore = "needs the test sequences of ISO/IEC 14496-26"]
+fn raw_data_blocks_of_adts_sequences() {
+    let mut protected = 0;
+    for path in files(&annex().join("compressedAdts"), "adts") {
+        let name = stem(&path);
+        if !name.starts_with("al") {
+            continue;
+        }
+        let data = std::fs::read(&path).unwrap();
+        let (mut rest, mut frames, mut elements) = (data.as_slice(), 0, 0);
+        while !rest.is_empty() {
+            let frame = Frame::parse(rest).unwrap();
+            let blocks =
+                adts_blocks(&frame).unwrap_or_else(|e| panic!("{name}, frame {frames}: {e}"));
+            if let RawDataBlocks::Single {
+                crc_check: Some(_), ..
+            } = frame.raw_data_blocks()
+            {
+                protected += 1;
+            }
+            elements += blocks.iter().map(|b| b.elements.len()).sum::<usize>();
+            rest = &rest[frame.header().frame_length()..];
+            frames += 1;
+        }
+        eprintln!("{name}: {frames} frames, {elements} channel elements");
+    }
+    eprintln!("{protected} frames with a CRC");
+    assert!(protected > 0);
+}
+
 /// An audio stream of an MP4 file, as ffprobe gives it.
 struct Stream {
     file: PathBuf,
+    index: String,
     codec_name: String,
     extradata: Vec<u8>,
 }
@@ -145,28 +180,56 @@ fn probe_file(file: &Path) -> Vec<Stream> {
         if line == "[STREAM]" {
             streams.push(Stream {
                 file: file.to_owned(),
+                index: String::new(),
                 codec_name: String::new(),
                 extradata: Vec::new(),
             });
+        } else if let Some(index) = line.strip_prefix("index=") {
+            streams.last_mut().unwrap().index = index.to_owned();
         } else if let Some(name) = line.strip_prefix("codec_name=") {
             streams.last_mut().unwrap().codec_name = name.to_owned();
         } else if line == "extradata=" {
-            // A hex dump: `00000000: 1210 56e5 9800                ..V...`.
-            let stream = streams.last_mut().unwrap();
-            for line in lines.by_ref() {
-                let Some((_, dump)) = line.split_once(": ") else {
-                    break;
-                };
-                let hex: String = dump.split("  ").next().unwrap().split(' ').collect();
-                stream.extradata.extend(
-                    (0..hex.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()),
-                );
-            }
+            streams.last_mut().unwrap().extradata = hex_dump(&mut lines);
         }
     }
     streams
+}
+
+/// The bytes of a hex dump of ffprobe's `-show_data`, up to the line that
+/// ends it: `00000000: 1210 56e5 9800                ..V...`.
+fn hex_dump<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for line in lines {
+        let Some((_, dump)) = line.split_once(": ") else {
+            break;
+        };
+        let hex: String = dump.split("  ").next().unwrap().split(' ').collect();
+        bytes.extend(
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()),
+        );
+    }
+    bytes
+}
+
+/// The packets of `stream`, from `ffprobe -show_packets -show_data`.
+fn packets(stream: &Stream) -> Vec<Vec<u8>> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", &stream.index])
+        .args(["-show_packets", "-show_data"])
+        .arg(&stream.file)
+        .output()
+        .expect("ffprobe runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut packets = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line == "data=" {
+            packets.push(hex_dump(&mut lines));
+        }
+    }
+    packets
 }
 
 /// What a name of clause 6.1 says of an SBR sequence,
@@ -276,4 +339,77 @@ fn audio_specific_configs_of_mp4_sequences() {
     eprintln!("skipped, of 960 samples a frame: {skipped:#?}");
     // Of the 471 sequences of AAC LC, with SBR and PS.
     assert_eq!((checked, skipped.len()), (269, 202));
+}
+
+/// Every packet of every MP4 sequence of AAC LC, with SBR and PS, is read
+/// as one `raw_data_block()`, whole.
+#[test]
+#[ignore = "needs the test sequences of ISO/IEC 14496-26 and ffprobe"]
+fn raw_data_blocks_of_mp4_sequences() {
+    let streams = probe(&files(&annex().join("compressedMp4"), "mp4"));
+    let streams: Vec<(&Stream, AudioSpecificConfig)> = (streams.iter())
+        .filter(|s| s.codec_name == "aac")
+        .filter_map(|s| Some((s, AudioSpecificConfig::parse(&s.extradata).ok()?)))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(String, usize, usize, Vec<String>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((stream, asc)) = streams.get(i) else {
+                            break results;
+                        };
+                        let config = Config {
+                            frequency: SamplingFrequency::for_rate(asc.sample_rate()),
+                            mpeg4: true,
+                        };
+                        let (mut sbr, mut errors) = (0, Vec::new());
+                        let packets = packets(stream);
+                        for (i, packet) in packets.iter().enumerate() {
+                            match RawDataBlock::read(packet, config, None) {
+                                Ok(block) if block.len == packet.len() => sbr += block.sbr.len(),
+                                Ok(block) => errors.push(format!(
+                                    "packet {i}: {} of {} bytes",
+                                    block.len,
+                                    packet.len()
+                                )),
+                                Err(e) => errors.push(format!("packet {i}: {e}")),
+                            }
+                        }
+                        let name = stem(&stream.file).to_owned();
+                        results.push((name, packets.len(), sbr, errors));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    let (mut packets, mut failed) = (0, 0);
+    for (name, count, sbr, errors) in &results {
+        packets += count;
+        if !errors.is_empty() {
+            failed += 1;
+            eprintln!(
+                "{name}: {} of {count} packets: {:?}",
+                errors.len(),
+                &errors[..errors.len().min(3)]
+            );
+        } else if name.starts_with("al_sbr") {
+            assert!(*sbr > 0, "{name}: no SBR payload");
+        }
+    }
+    eprintln!("{} sequences, {packets} packets", results.len());
+    assert_eq!(failed, 0);
+    // The 269 sequences of AAC LC, with SBR and PS, of 1024 samples a frame
+    // (Table 2), and 91 streams of AAC LC in the sequences of systems,
+    // `Abv3`.
+    let lc = results.iter().filter(|r| r.0.starts_with("al")).count();
+    assert_eq!((lc, results.len() - lc), (269, 91));
 }
