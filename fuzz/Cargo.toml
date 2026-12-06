@@ -1,0 +1,28 @@
+[package]
+name = "aac-decoder-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.aac-decoder]
+path = ".."
+
+[[bin]]
+name = "adts"
+path = "fuzz_targets/adts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audio_specific_config"
+path = "fuzz_targets/audio_specific_config.rs"
+test = false
+doc = false
+bench = false
