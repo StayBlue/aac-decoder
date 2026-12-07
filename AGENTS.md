@@ -56,8 +56,10 @@ the wording was proposed by the agent and approved by the user.*
 The decoder decodes AAC-LC, alone, with SBR ("HE-AAC"), or with SBR and PS
 ("HE-AAC v2"), with 1024-sample frames. It accepts ADTS frames, and
 `raw_data_block()` payloads with the `AudioSpecificConfig` the caller gives,
-as a demuxer of another container would give them. It gives PCM samples as
-32-bit floats, and does not resample, downmix or apply gain.
+as a demuxer of another container would give them, or, where none describes
+them, with the sampling frequency and channel configuration the caller
+gives. It gives PCM samples as 32-bit floats, and does not resample, downmix
+or apply gain.
 
 - Reading files, or containers such as MP4, Matroska, LATM/LOAS or ADIF, is
   out of scope. Ask before adding one.
@@ -66,7 +68,9 @@ as a demuxer of another container would give them. It gives PCM samples as
   the downmix of a `program_config_element()`.
 
 *User, 2026-12-06, when the project was started: the wording was proposed by
-the agent and approved by the user.*
+the agent and approved by the user. User, 2026-12-07, when raw blocks
+without a configuration were decided: their clause was proposed by the agent
+and approved by the user.*
 
 ## Untrusted input
 
