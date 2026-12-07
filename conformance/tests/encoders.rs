@@ -5,8 +5,8 @@
 //! signal: ffmpeg's native AAC encoder for AAC LC, and `fdkaac` for HE-AAC
 //! and HE-AAC v2, with CRCs. Decodes those it can, and compares the samples
 //! with those that ffmpeg's decoder and FAAD2's, run as separate programs,
-//! give. All of them must be on the path; run `cargo test -- --ignored`.
-//! `EVIDENCE.md` gives the versions used.
+//! give. All of them must be on the path, and a missing one fails the test;
+//! see the crate's documentation. `EVIDENCE.md` gives the versions used.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,7 +86,7 @@ fn write_signal(path: &Path, channels: u16) {
 }
 
 fn run(command: &mut Command) {
-    let output = command.output().expect("the encoder runs");
+    let output = (command.output()).unwrap_or_else(|e| panic!("{command:?}: {e}"));
     assert!(output.status.success(), "{command:?}: {output:?}");
 }
 
@@ -140,7 +140,6 @@ fn read(path: &Path) -> Seen {
 /// ffmpeg's native encoder, whose AAC LC uses noise substitution and
 /// intensity stereo at low rates.
 #[test]
-#[ignore = "needs ffmpeg"]
 fn ffmpeg_streams_are_read() {
     let dir = TempDir::new("ffmpeg");
     let wav = dir.0.join("signal.wav");
@@ -163,7 +162,6 @@ fn ffmpeg_streams_are_read() {
 /// `fdkaac`'s HE-AAC and HE-AAC v2, whose frames a CRC protects: of a
 /// pair and its SBR, and of one channel with SBR and PS.
 #[test]
-#[ignore = "needs fdkaac"]
 fn fdkaac_streams_with_crcs_are_read() {
     let dir = TempDir::new("fdkaac");
     let wav = dir.0.join("signal.wav");
@@ -184,7 +182,7 @@ fn fdkaac_streams_with_crcs_are_read() {
 
 /// The standard output of `command`, which must succeed.
 fn output(command: &mut Command) -> Vec<u8> {
-    let output = command.output().expect("the program runs");
+    let output = (command.output()).unwrap_or_else(|e| panic!("{command:?}: {e}"));
     assert!(output.status.success(), "{command:?}: {output:?}");
     output.stdout
 }
@@ -270,7 +268,6 @@ fn agrees(samples: &[f32], reference: &[f32], k: i32) -> Result<(), String> {
 /// two decoders make alike, decodes to the samples that ffmpeg's decoder
 /// and FAAD2's give, from the first, within 20 bits.
 #[test]
-#[ignore = "needs ffmpeg and faad"]
 fn ffmpeg_streams_decode_as_ffmpeg_and_faad_decode_them() {
     let dir = TempDir::new("lc");
     for channels in [1, 2] {
@@ -338,7 +335,6 @@ fn adts_frame(ics: &str) -> Vec<u8> {
 /// them, decode as ffmpeg's decoder and FAAD2's decode them: of a stream
 /// whose first window sequence is loud, and whose second is silent.
 #[test]
-#[ignore = "needs ffmpeg and faad"]
 fn the_first_block_decodes_as_ffmpeg_and_faad_decode_it() {
     let dir = TempDir::new("first");
     let aac = dir.0.join("first.aac");
@@ -374,7 +370,6 @@ fn the_first_block_decodes_as_ffmpeg_and_faad_decode_it() {
 /// element as two channels, of its mono signal where it carries no
 /// parametric stereo.
 #[test]
-#[ignore = "needs fdkaac and ffmpeg"]
 fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
     // FAAD2 is not a reference here: it gives other samples than this
     // decoder and ffmpeg's in some frames with variable borders, where the
@@ -456,7 +451,6 @@ fn ffmpeg_stream(dir: &Path, bitrate: &str, pns: bool) -> PathBuf {
 /// counts, are ignored by ffmpeg's decoder and FAAD2's: they give the
 /// samples that they give without them, as this decoder does.
 #[test]
-#[ignore = "needs ffmpeg and faad"]
 fn ffmpeg_and_faad_ignore_bytes_after_a_block() {
     let dir = TempDir::new("after");
     let aac = ffmpeg_stream(&dir.0, "128k", false);
@@ -480,7 +474,6 @@ fn ffmpeg_and_faad_ignore_bytes_after_a_block() {
 /// codebook: they give the samples that they give of the frames marked as
 /// of MPEG-4 audio, as this decoder does.
 #[test]
-#[ignore = "needs ffmpeg and faad"]
 fn ffmpeg_and_faad_decode_noise_in_mpeg2_streams() {
     let dir = TempDir::new("mpeg2");
     let aac = ffmpeg_stream(&dir.0, "32k", true);

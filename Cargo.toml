@@ -9,15 +9,18 @@ repository = "https://github.com/StayBlue/aac-decoder"
 readme = "README.md"
 keywords = ["aac", "audio", "decoder", "he-aac", "codec"]
 categories = ["multimedia::audio", "multimedia::encoding"]
-exclude = ["/fuzz", "/tests", "/.gitignore"]
+exclude = ["/.github", "/.gitignore", "/conformance", "/fuzz", "/rust-toolchain.toml"]
 
 [dependencies]
 
-[features]
-# `aac_decoder::internals`, for the crate's tests and fuzz targets. Not part
-# of the stable API.
-unstable = []
+[workspace]
+members = [".", "conformance"]
+# Plain `cargo test` stays fast and hermetic; run the checks that need the
+# conformance sequences and other programs with `cargo test --workspace` or
+# `-p aac-decoder-conformance`.
+default-members = ["."]
 
-[dev-dependencies]
-# The crate's own tests read its internals.
-aac-decoder = { path = ".", features = ["unstable"] }
+[features]
+# `aac_decoder::internals`, for aac-decoder-conformance and the fuzz
+# targets. Not part of the stable API.
+unstable = []

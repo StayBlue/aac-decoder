@@ -7,6 +7,11 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+# A workspace of its own, built with `cargo +nightly fuzz`, outside the
+# decoder's.
+[workspace]
+members = ["."]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 

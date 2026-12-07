@@ -4,10 +4,10 @@
 //! Reads the test sequences of ISO/IEC 14496-26:2024, from its electronic
 //! annex, which is not distributed with the crate, and decodes them to its
 //! reference waveforms: set `AAC_CONFORMANCE_DIR` to the directory that
-//! holds its `compressedAdts`, `compressedMp4` and `referencesWav`, and run
-//! `cargo test --release -- --ignored`. The
-//! `AudioSpecificConfig()` of each MP4 file is taken from the output of
-//! `ffprobe -show_streams -show_data`, which must be on the path.
+//! holds its `compressedAdts`, `compressedMp4` and `referencesWav`; see the
+//! crate's documentation. The `AudioSpecificConfig()` of each MP4 file is
+//! taken from the output of `ffprobe -show_streams -show_data`, which must
+//! be on the path.
 //!
 //! Each sequence is held to what its name says of it, by the conventions of
 //! clause 6.1 (Tables 2 and 3). The sequences of a tool the decoder does
@@ -77,7 +77,6 @@ fn fs(code: &str) -> Option<u32> {
 /// read, at the sequence's sampling frequency, up to the end of the file;
 /// those of other object types are refused as such.
 #[test]
-#[ignore = "needs the test sequences of ISO/IEC 14496-26"]
 fn adts_sequences_are_read_to_their_end() {
     let mut skipped = Vec::new();
     for path in files(&annex().join("compressedAdts"), "adts") {
@@ -109,7 +108,6 @@ fn adts_sequences_are_read_to_their_end() {
 /// Every `raw_data_block()` of every ADTS sequence of AAC LC is read to the
 /// end of the frame, and the CRC of each protected frame matches.
 #[test]
-#[ignore = "needs the test sequences of ISO/IEC 14496-26"]
 fn raw_data_blocks_of_adts_sequences() {
     let mut protected = 0;
     for path in files(&annex().join("compressedAdts"), "adts") {
@@ -275,7 +273,6 @@ fn sbr_name(name: &str) -> SbrName {
 /// valid, or as of something the decoder does not decode, and those of AAC
 /// LC, with SBR and PS, as their names describe them.
 #[test]
-#[ignore = "needs the test sequences of ISO/IEC 14496-26 and ffprobe"]
 fn audio_specific_configs_of_mp4_sequences() {
     let streams = probe(&files(&annex().join("compressedMp4"), "mp4"));
     let (mut read, mut checked) = (0, 0);
@@ -345,7 +342,6 @@ fn audio_specific_configs_of_mp4_sequences() {
 /// Every packet of every MP4 sequence of AAC LC, with SBR and PS, is read
 /// as one `raw_data_block()`, whole.
 #[test]
-#[ignore = "needs the test sequences of ISO/IEC 14496-26 and ffprobe"]
 fn raw_data_blocks_of_mp4_sequences() {
     let streams = probe(&files(&annex().join("compressedMp4"), "mp4"));
     let streams: Vec<(&Stream, AudioSpecificConfig)> = (streams.iter())
@@ -725,7 +721,6 @@ fn procedure(name: &str) -> &'static str {
 /// test, as clause 7.4.2.3 recommends. Those of frames of 960 samples are
 /// skipped and listed.
 #[test]
-#[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
 fn al_sequences_decode_to_their_reference_waveforms() {
     let annex = annex();
     let files: Vec<PathBuf> = files(&annex.join("compressedMp4"), "mp4")
@@ -886,7 +881,6 @@ fn sbr_limits(tool: &str) -> (f64, f64) {
 // internal reference SBR decoder, which this test does not have; the
 // reference waveforms, "for reference only", stand in for it.
 #[test]
-#[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
 fn sbr_sequences_decode_to_their_reference_waveforms() {
     let annex = annex();
     let mut skipped = Vec::new();
@@ -989,7 +983,6 @@ fn ps_limits(number: u32) -> (f64, f64) {
 // As of SBR, the reference waveforms stand in for the reference decoder of
 // clause 7.18.2.3.
 #[test]
-#[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
 fn ps_sequences_decode_to_their_reference_waveforms() {
     let annex = annex();
     let mut skipped = Vec::new();

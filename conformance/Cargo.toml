@@ -1,0 +1,12 @@
+[package]
+name = "aac-decoder-conformance"
+description = "Checks aac-decoder against ISO/IEC 14496-26 and decoders used as black boxes."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[dependencies]
+# The decoder's building blocks, through its `internals` module.
+aac-decoder = { path = "..", features = ["unstable"] }
