@@ -600,3 +600,201 @@ fn the_symphonia_adapter_decodes_he_aac_as_the_decoder_does() {
         );
     }
 }
+
+/// The bits of WAVE_FORMAT_EXTENSIBLE's `dwChannelMask`, in the order of
+/// the channels of a WAV file, as ffmpeg names them.
+const WAV_SPEAKERS: [&str; 11] = [
+    "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR",
+];
+
+/// One second of 16-bit WAV at 48 kHz of the speakers of `mask` (see
+/// [`WAV_SPEAKERS`]), each a tone of its own: 60 Hz of the low frequency
+/// speaker, which an LFE element carries, and others far apart.
+fn write_tones(path: &Path, mask: u32) {
+    let rate = 48_000u32;
+    let bits: Vec<u32> = (0..32).filter(|bit| (mask >> bit) & 1 == 1).collect();
+    let channels = bits.len() as u16;
+    let mut pcm = Vec::new();
+    for t in 0..rate {
+        let s = f64::from(t) / f64::from(rate);
+        for (i, &bit) in bits.iter().enumerate() {
+            let hz = if bit == 3 {
+                60.0
+            } else {
+                300.0 + 470.0 * i as f64
+            };
+            let x = (0.3 * (std::f64::consts::TAU * hz * s).sin() * 32_000.0) as i16;
+            pcm.extend(x.to_le_bytes());
+        }
+    }
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((60 + pcm.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(40u32.to_le_bytes());
+    wav.extend(0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+    wav.extend(channels.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((2 * u32::from(channels) * rate).to_le_bytes());
+    wav.extend((2 * channels).to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(22u16.to_le_bytes()); // cbSize
+    wav.extend(16u16.to_le_bytes()); // wValidBitsPerSample
+    wav.extend(mask.to_le_bytes());
+    // KSDATAFORMAT_SUBTYPE_PCM
+    wav.extend([
+        0x01, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+    ]);
+    wav.extend(b"data");
+    wav.extend((pcm.len() as u32).to_le_bytes());
+    wav.extend(pcm);
+    std::fs::write(path, wav).unwrap();
+}
+
+/// The speaker of each channel of a 32-bit float WAV file, by the bits of
+/// its channel mask, and its samples, interleaved.
+fn read_wav(data: &[u8]) -> (Vec<u32>, Vec<f32>) {
+    let mut rest = &data[12..];
+    let (mut speakers, mut samples) = (None, None);
+    while rest.len() >= 8 {
+        // Of a WAV file written to a pipe, the data's size is not known,
+        // and the data runs to the end.
+        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        let size = size.min(rest.len() - 8);
+        let body = &rest[8..8 + size];
+        match &rest[..4] {
+            b"fmt " => {
+                let channels = u16::from_le_bytes([body[2], body[3]]);
+                let mask = match u16::from_le_bytes([body[0], body[1]]) {
+                    0xFFFE => u32::from_le_bytes(body[20..24].try_into().unwrap()),
+                    _ if channels == 1 => 1 << 2,
+                    _ if channels == 2 => 0b11,
+                    tag => panic!("a format {tag:#x} of {channels} channels"),
+                };
+                speakers = Some((0..32).filter(|bit| (mask >> bit) & 1 == 1).collect());
+            }
+            b"data" => samples = Some(floats(body)),
+            _ => {}
+        }
+        rest = &rest[(8 + size).next_multiple_of(2).min(rest.len())..];
+    }
+    (speakers.unwrap(), samples.unwrap())
+}
+
+/// The channel of `channels`, interleaved in `samples`, whose samples are
+/// most like those of `reference`, and how alike: their correlation.
+fn likest(reference: &[f32], samples: &[f32], channels: usize) -> (usize, f64) {
+    let correlation = |c: usize| {
+        let other = samples.iter().skip(c).step_by(channels);
+        let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+        for (&x, &y) in reference.iter().zip(other) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            (xy, xx, yy) = (xy + x * y, xx + x * x, yy + y * y);
+        }
+        xy / (xx * yy).sqrt()
+    };
+    (0..channels)
+        .map(|c| (c, correlation(c)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+}
+
+/// ffmpeg's decoder, run as a separate program, places the channels of
+/// `program_config_element()`s where this decoder names their speakers:
+/// of streams that ffmpeg's encoder writes with `-aac_pce`, and of its 5.1
+/// with the back pair moved to the side channels, which it does not write.
+/// Its WAV speakers are taken as the decoder's are in Symphonia: the
+/// surround speakers at the back, or at the sides beside rear surround
+/// speakers.
+#[test]
+fn ffmpeg_places_the_channels_of_programs_as_this_decoder_does() {
+    use Speaker::*;
+    let dir = TempDir::new("programs");
+    let named = |speaker: Speaker, speakers: &[Speaker]| match speaker {
+        FrontLeft => "FL",
+        FrontRight => "FR",
+        FrontCenter => "FC",
+        LowFrequency => "LFE",
+        FrontLeftCenter => "FLC",
+        FrontRightCenter => "FRC",
+        RearCenter => "BC",
+        SurroundLeft if speakers.contains(&RearSurroundLeft) => "SL",
+        SurroundRight if speakers.contains(&RearSurroundRight) => "SR",
+        SurroundLeft | RearSurroundLeft => "BL",
+        SurroundRight | RearSurroundRight => "BR",
+        SideSurroundLeft => "SL",
+        SideSurroundRight => "SR",
+        other => panic!("{other:?}"),
+    };
+    // Stereo, 2.1, quad, 5.1, 6.1, 7.1 and 7.1 (wide), by their masks.
+    let layouts = [
+        (0x003, false),
+        (0x00B, false),
+        (0x033, false),
+        (0x03F, false),
+        (0x03F, true),
+        (0x70F, false),
+        (0x63F, false),
+        (0x0FF, false),
+    ];
+    for (mask, side) in layouts {
+        let wav = dir.0.join("tones.wav");
+        write_tones(&wav, mask);
+        let aac = dir.0.join("program.aac");
+        run(Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .args(["-c:a", "aac", "-b:a", "256k", "-aac_pce", "1", "-f", "adts"])
+            .arg(&aac));
+        if side {
+            // num_side_channel_elements 1 and num_back_channel_elements 0,
+            // of the program that starts the first block, and any after:
+            // its elements stay as they were, and the back pair is a side
+            // pair.
+            let data = std::fs::read(&aac).unwrap();
+            assert_eq!(data[7] >> 5, 0b101, "a first block that starts with ID_PCE");
+            let data = changed(&data, |_, block| {
+                if block[0] >> 5 != 0b101 {
+                    return;
+                }
+                // Bits 17 to 24 of the block: num_side_channel_elements and
+                // num_back_channel_elements.
+                let bits = u32::from_be_bytes(block[..4].try_into().unwrap());
+                let counts = (bits >> 7) & 0xFF;
+                assert_eq!(counts, 0x01, "no side elements and one back element");
+                let bits = (bits & !(0xFF << 7)) | (0x10 << 7);
+                block[..4].copy_from_slice(&bits.to_be_bytes());
+            });
+            std::fs::write(&aac, data).unwrap();
+        }
+        let data = std::fs::read(&aac).unwrap();
+        let frame = Frame::parse(&data).unwrap();
+        let mut decoder = Decoder::from_adts(frame.header());
+        let speakers = decoder
+            .decode_adts(&frame)
+            .unwrap()
+            .speakers()
+            .unwrap()
+            .to_vec();
+        let (samples, _) = decode(&aac);
+        let (positions, reference) = read_wav(&output(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&aac)
+                .args(["-c:a", "pcm_f32le", "-f", "wav", "-"]),
+        ));
+        assert_eq!(positions.len(), speakers.len(), "{mask:#x}");
+        let channels = speakers.len();
+        for (c, &speaker) in speakers.iter().enumerate() {
+            let ours: Vec<f32> = samples.iter().skip(c).step_by(channels).copied().collect();
+            let (theirs, correlation) = likest(&ours, &reference, channels);
+            assert!(correlation > 0.999, "{mask:#x} {speaker:?}: {correlation}");
+            let position = WAV_SPEAKERS[positions[theirs] as usize];
+            assert_eq!(
+                named(speaker, &speakers),
+                position,
+                "{mask:#x} {side} {speaker:?}"
+            );
+        }
+    }
+}

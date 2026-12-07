@@ -308,6 +308,12 @@ fn place(places: &Places, center: Option<Speaker>, pairs: &[[Speaker; 2]]) -> Op
 // a group at each height are placed as those of normal height, and named as
 // configurations 13 and 14 name them: front, a center and a pair, top and
 // bottom; side, a pair, top; back, a pair and a center, top.
+// Settled by decoding with ffmpeg (black box), in
+// `ffmpeg_places_the_channels_of_programs_as_this_decoder_does` in
+// `conformance/tests/encoders.rs`, for the front center pair inside the
+// front pair, the side pair, the back pair alone, with a center after it,
+// and the two back pairs from the outside in: ffmpeg places each channel
+// at the speaker named here. It does not read the height extension.
 //
 // Spec gap: groups of more elements, such as three pairs in front or two at
 // the sides, a lone SCE at the sides, at any height, where configuration 13

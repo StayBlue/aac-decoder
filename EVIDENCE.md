@@ -21,6 +21,11 @@ evidence, references and test streams were taken with.
   `conformance/tests/encoders.rs`: noise substitution in MPEG-2 streams, in
   `src/raw_data_block/ics.rs`.
 
+- ffmpeg n9.1, in
+  `ffmpeg_places_the_channels_of_programs_as_this_decoder_does` in
+  `conformance/tests/encoders.rs`: the speakers of the groups of a
+  `program_config_element()`, in `src/layout.rs`.
+
 ## Decoders as references
 
 - ffmpeg n9.1 and FAAD2 2.11.4: the samples of AAC LC in one channel and
@@ -32,6 +37,7 @@ evidence, references and test streams were taken with.
 ## Encoders of test streams
 
 - ffmpeg n9.1, its native AAC encoder (`-c:a aac`): AAC LC, in one channel
-  and two, in `conformance/tests/encoders.rs`.
+  and two, and in programs of up to eight channels (`-aac_pce 1`), in
+  `conformance/tests/encoders.rs`.
 - fdkaac 1.0.9, with libfdk-aac 3.0.0: HE-AAC and HE-AAC v2, in
   `conformance/tests/encoders.rs`.
