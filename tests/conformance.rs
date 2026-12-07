@@ -366,7 +366,6 @@ fn raw_data_blocks_of_mp4_sequences() {
                         };
                         let config = Config {
                             frequency: SamplingFrequency::for_rate(asc.sample_rate()),
-                            mpeg4: true,
                         };
                         let (mut sbr, mut errors) = (0, Vec::new());
                         let packets = packets(stream);

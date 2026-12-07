@@ -303,9 +303,6 @@ pub struct Allowed {
     /// The intensity codebooks: in the right channel of a
     /// `channel_pair_element()` with a common `ics_info()` (clause 12.2.3).
     pub intensity: bool,
-    /// `NOISE_HCB`: in MPEG-4 audio, whose ISO/IEC 14496-3 defines it,
-    /// where ISO/IEC 13818-7 reserves it (clause 9.3).
-    pub noise: bool,
 }
 
 /// An `individual_channel_stream()` (Table 16), with its scalefactors and
@@ -450,9 +447,12 @@ impl ChannelStream {
             let mut k = 0;
             while k < max_sfb {
                 let sect_cb = Codebook(r.read(4)? as u8);
-                if sect_cb.number() == 12 || (sect_cb.is_noise() && !allowed.noise) {
-                    // Codebooks 12 and 13 "are reserved" (clause 9.3), 13 but
-                    // in MPEG-4 audio.
+                // Spec gap: ISO/IEC 13818-7 reserves codebooks 12 and 13
+                // (clause 9.3), and ISO/IEC 14496-3 makes 13 NOISE_HCB, but
+                // neither says what a decoder of an MPEG-2 stream, such as
+                // ADTS of ID 1, does with 13. It is read as NOISE_HCB, the
+                // only meaning that either standard gives it, in any stream.
+                if sect_cb.number() == 12 {
                     return Err(Error::invalid("a reserved sect_cb"));
                 }
                 if sect_cb.is_intensity() && !allowed.intensity {
@@ -572,10 +572,7 @@ pub(crate) mod tests {
 
     const FS: SamplingFrequency = SamplingFrequency::Hz48000;
 
-    const MPEG2: Allowed = Allowed {
-        intensity: false,
-        noise: false,
-    };
+    const WITHOUT_INTENSITY: Allowed = Allowed { intensity: false };
 
     fn ics_info(digits: &str) -> Result<IcsInfo, Error> {
         IcsInfo::read(&mut BitReader::new(&bytes(digits)), FS)
@@ -641,7 +638,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_silent_channel_has_no_sections() {
-        let silent = channel(&["01100100", &long(0), "0 0 0"].concat(), MPEG2).unwrap();
+        let silent = channel(&["01100100", &long(0), "0 0 0"].concat(), WITHOUT_INTENSITY).unwrap();
         assert_eq!(silent.global_gain, 100);
         assert_eq!(silent.spectrum, [0; 1024]);
         assert_eq!(silent.tns, None);
@@ -658,17 +655,16 @@ pub(crate) mod tests {
             "0 0 0",
         ]
         .concat();
-        let silent = channel(&digits, MPEG2).unwrap();
+        let silent = channel(&digits, WITHOUT_INTENSITY).unwrap();
         assert_eq!(silent.band_types[0], [Codebook::ZERO; MAX_BANDS]);
         // A section past max_sfb.
         let digits = ["01100100", &long(2), "0000 00011"].concat();
         assert_eq!(
-            channel(&digits, MPEG2),
+            channel(&digits, WITHOUT_INTENSITY),
             Err(Error::invalid("a section past max_sfb"))
         );
         for (codebook, error) in [
             ("1100", "a reserved sect_cb"),
-            ("1101", "a reserved sect_cb"),
             (
                 "1110",
                 "an intensity codebook outside the right channel of a common window",
@@ -679,7 +675,10 @@ pub(crate) mod tests {
             ),
         ] {
             let digits = ["01100100", &long(1), codebook, "00001"].concat();
-            assert_eq!(channel(&digits, MPEG2), Err(Error::invalid(error)));
+            assert_eq!(
+                channel(&digits, WITHOUT_INTENSITY),
+                Err(Error::invalid(error))
+            );
         }
     }
 
@@ -703,10 +702,7 @@ pub(crate) mod tests {
             "0",
         ]
         .concat();
-        let allowed = Allowed {
-            intensity: true,
-            noise: true,
-        };
+        let allowed = Allowed { intensity: true };
         let channel = channel(&digits, allowed).unwrap();
         let types: Vec<u8> = channel.band_types[0][..7]
             .iter()
@@ -724,7 +720,7 @@ pub(crate) mod tests {
         // global_gain 255, then +1.
         let digits = ["11111111", &long(1), "0001 00001", "1010"].concat();
         assert_eq!(
-            channel(&digits, MPEG2),
+            channel(&digits, WITHOUT_INTENSITY),
             Err(Error::invalid("a scalefactor outside 0 to 255"))
         );
     }
@@ -768,7 +764,7 @@ pub(crate) mod tests {
         for (y, z) in [(1, -1), (2, 0), (-3, 4), (0, 1)] {
             digits.push_str(&book6(y, z));
         }
-        let channel = channel(&digits, MPEG2).unwrap();
+        let channel = channel(&digits, WITHOUT_INTENSITY).unwrap();
         let mut expected = [0; 1024];
         expected[..4].copy_from_slice(&[1, -1, 2, 0]);
         expected[128..132].copy_from_slice(&[-3, 4, 0, 1]);
@@ -795,11 +791,11 @@ pub(crate) mod tests {
             ]
             .concat()
         };
-        let channel = channel(&digits(pulse_data), MPEG2).unwrap();
+        let channel = channel(&digits(pulse_data), WITHOUT_INTENSITY).unwrap();
         assert_eq!(channel.spectrum[..4], [4, -1, -5, 0]);
         // A pulse_start_sfb of num_swb, 49.
         assert_eq!(
-            super::tests::channel(&digits("1 00 110001 00000 0001"), MPEG2),
+            super::tests::channel(&digits("1 00 110001 00000 0001"), WITHOUT_INTENSITY),
             Err(Error::invalid("a pulse_start_sfb from num_swb on"))
         );
         // From the last band, at 928, three offsets of 31 reach 1021, which
@@ -808,10 +804,10 @@ pub(crate) mod tests {
             let offsets = "11111 0001 ".repeat(number_pulse + 1);
             digits(&format!("1 {number_pulse:02b} 110000 {offsets}"))
         };
-        let channel = super::tests::channel(&last(2), MPEG2).unwrap();
+        let channel = super::tests::channel(&last(2), WITHOUT_INTENSITY).unwrap();
         assert_eq!(channel.spectrum[1021], -1);
         assert_eq!(
-            super::tests::channel(&last(3), MPEG2),
+            super::tests::channel(&last(3), WITHOUT_INTENSITY),
             Err(Error::invalid("a pulse_offset past the last band"))
         );
     }

@@ -20,7 +20,6 @@ fuzz_target!(|data: &[u8]| {
     };
     let config = Config {
         frequency: SamplingFrequency::for_rate(FREQUENCIES[usize::from(choice & 0xF) % 12]),
-        mpeg4: choice & 0x10 != 0,
     };
     let crc = (choice & 0x20 != 0).then_some(0xFFFF);
     if let Ok(read) = RawDataBlock::read(block, config, crc) {

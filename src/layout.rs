@@ -183,7 +183,6 @@ mod tests {
         digits += "111";
         let config = Config {
             frequency: SamplingFrequency::Hz48000,
-            mpeg4: true,
         };
         RawDataBlock::read(bytes(&digits).leak(), config, None).unwrap()
     }

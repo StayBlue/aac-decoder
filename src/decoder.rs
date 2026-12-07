@@ -193,7 +193,6 @@ impl Decoder {
         let mut decoder = Self::with(
             Config {
                 frequency: SamplingFrequency::for_rate(config.sample_rate()),
-                mpeg4: true,
             },
             config.sample_rate(),
             Some(layout),
@@ -221,7 +220,6 @@ impl Decoder {
         Self::with(
             Config {
                 frequency: SamplingFrequency::for_rate(stream.sample_rate),
-                mpeg4: stream.mpeg4,
             },
             stream.sample_rate,
             layout,
@@ -255,24 +253,27 @@ impl Decoder {
         }
     }
 
-    /// Decodes the `raw_data_block()` that `data` holds, whole, into
-    /// [`BLOCK_SAMPLES`] samples of each channel.
+    /// Decodes the `raw_data_block()` that `data` starts with into
+    /// [`BLOCK_SAMPLES`] samples of each channel. Bytes after the block are
+    /// ignored.
+    //
+    // Spec gap: as of an ADTS frame (see `adts_blocks`), the payload that a
+    // container gives delimits the block, and what a decoder does with
+    // bytes after it is not said.
     pub fn decode(&mut self, data: &[u8]) -> Result<Samples<'_>, Error> {
         let block = RawDataBlock::read(data, self.config, None)?;
-        if block.len != data.len() {
-            return Err(Error::invalid("bytes after a raw_data_block()"));
-        }
         self.decode_blocks(&[block])
     }
 
     /// Decodes the `raw_data_block()`s of the ADTS frame `frame`, in
     /// order, into [`BLOCK_SAMPLES`] samples of each channel for each.
     ///
-    /// The CRCs of a protected frame must match. A frame whose header
-    /// describes another stream than the frame before, by its MPEG version,
-    /// sampling frequency or channel configuration, starts that stream:
-    /// the decoder decodes it as a decoder [made](Self::from_adts) from its
-    /// header would.
+    /// The CRCs of a protected frame must match, and bytes after a block,
+    /// within where the frame says that the block ends, are ignored. A
+    /// frame whose header describes another stream than the frame before,
+    /// by its MPEG version, sampling frequency or channel configuration,
+    /// starts that stream: the decoder decodes it as a decoder
+    /// [made](Self::from_adts) from its header would.
     pub fn decode_adts(&mut self, frame: &Frame<'_>) -> Result<Samples<'_>, Error> {
         let blocks = adts_blocks(frame)?;
         let header = frame.header();
@@ -320,7 +321,7 @@ impl Decoder {
                     targets(block, coupling)?;
                 }
             }
-            if layout.is_none() && !self.config.mpeg4 {
+            if layout.is_none() && self.adts.is_some_and(|adts| !adts.mpeg4) {
                 // Spec reading: before the first program_config_element()
                 // of ADTS of channel configuration 0, the implicit channel
                 // mapping (clause 8.5.3.3) is taken for MPEG-2 AAC, which
@@ -896,6 +897,16 @@ mod tests {
     }
 
     #[test]
+    fn bytes_after_a_block_are_ignored() {
+        let first = block(&[sce(0, &pair(3, 2))]);
+        let mut decoder = Decoder::new(&mono());
+        let expected = decoder.decode(&first).unwrap().interleaved().to_vec();
+        let longer = [first, vec![0, 0x55]].concat();
+        let mut decoder = Decoder::new(&mono());
+        assert_eq!(decoder.decode(&longer).unwrap().interleaved(), expected);
+    }
+
+    #[test]
     fn an_error_leaves_the_decoder_as_it_was() {
         let first = block(&[sce(0, &pair(3, 2))]);
         let second = block(&[sce(0, &pair(-1, 0))]);
@@ -905,10 +916,8 @@ mod tests {
 
         let mut decoder = Decoder::new(&mono());
         decoder.decode(&first).unwrap();
-        // Truncated; with bytes after the block; and of two channels.
+        // Truncated, and of two channels.
         assert_eq!(decoder.decode(&first[..3]), Err(Error::Truncated));
-        let longer = [first.clone(), vec![0]].concat();
-        assert!(decoder.decode(&longer).is_err());
         let two = block(&[sce(0, &pair(1, 1)), sce(1, SILENT)]);
         assert_eq!(
             decoder.decode(&two),

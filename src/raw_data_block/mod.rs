@@ -49,9 +49,6 @@ pub struct Config {
     /// The sampling frequency whose tables decode the stream (see
     /// [`SamplingFrequency::for_rate`]).
     pub frequency: SamplingFrequency,
-    /// Whether the stream is of MPEG-4 audio, whose ISO/IEC 14496-3 adds
-    /// perceptual noise substitution, rather than MPEG-2 AAC.
-    pub mpeg4: bool,
 }
 
 /// A `raw_data_block()`.
@@ -345,10 +342,7 @@ impl Config {
     /// What the `individual_channel_stream()`s of an element may hold,
     /// where `intensity` allows the intensity codebooks.
     fn allowed(self, intensity: bool) -> Allowed {
-        Allowed {
-            intensity,
-            noise: self.mpeg4,
-        }
+        Allowed { intensity }
     }
 }
 
@@ -520,27 +514,23 @@ fn read_fill_element(r: &mut BitReader<'_>, after: usize) -> Result<Option<SbrPa
     Ok(payload)
 }
 
-/// Reads the `raw_data_block()`s of an ADTS frame, each of which must end
-/// where the frame says, and checks the CRCs that protect them, if any.
+/// Reads the `raw_data_block()`s of an ADTS frame, and checks the CRCs
+/// that protect them, if any. Bytes after a block, before where the frame
+/// says that the next block or the frame ends, are ignored.
 pub fn adts_blocks<'a>(frame: &Frame<'a>) -> Result<Vec<RawDataBlock<'a>>, Error> {
     let header = frame.header();
     let config = Config {
         frequency: SamplingFrequency::for_rate(header.sample_rate()),
-        mpeg4: header.mpeg4(),
     };
-    // The frame's syntax holds nothing after a block (Table 5): its bytes
-    // are those that aac_frame_length, or a raw_data_block_position, gives
-    // it.
-    let whole = |block: &RawDataBlock<'_>, len: usize| match block.len == len {
-        true => Ok(()),
-        false => Err(Error::invalid("bytes after a raw_data_block()")),
-    };
+    // Spec gap: the frame's syntax holds nothing after a block (Table 5),
+    // whose bytes end where aac_frame_length, or a raw_data_block_position,
+    // says, but the standard does not say what a decoder does with bytes
+    // between the two. They are ignored, as the frame delimits the block.
     match frame.raw_data_blocks() {
         RawDataBlocks::Single { block, crc_check } => {
             // adts_error_check() protects the header first.
             let register = crc_check.map(|_| crc::crc16(frame.header_bytes().iter().copied()));
             let read = RawDataBlock::read(block, config, register)?;
-            whole(&read, block.len())?;
             if read.crc != *crc_check {
                 return Err(Error::invalid("the crc_check of adts_error_check()"));
             }
@@ -549,7 +539,6 @@ pub fn adts_blocks<'a>(frame: &Frame<'a>) -> Result<Vec<RawDataBlock<'a>>, Error
         RawDataBlocks::Delimited(blocks) => (blocks.iter())
             .map(|(block, crc_check)| {
                 let read = RawDataBlock::read(block, config, Some(crc::INITIAL))?;
-                whole(&read, block.len())?;
                 if read.crc != Some(crc_check) {
                     return Err(Error::invalid(
                         "the crc_check of adts_raw_data_block_error_check()",
@@ -566,10 +555,7 @@ pub fn adts_blocks<'a>(frame: &Frame<'a>) -> Result<Vec<RawDataBlock<'a>>, Error
                 rest = &rest[block.len..];
                 read.push(block);
             }
-            match rest.is_empty() {
-                true => Ok(read),
-                false => Err(Error::invalid("bytes after a raw_data_block()")),
-            }
+            Ok(read)
         }
     }
 }
@@ -581,7 +567,6 @@ mod tests {
 
     const CONFIG: Config = Config {
         frequency: SamplingFrequency::Hz48000,
-        mpeg4: true,
     };
 
     fn read(digits: &str) -> Result<RawDataBlock<'static>, Error> {
@@ -870,17 +855,16 @@ mod tests {
     }
 
     #[test]
-    fn adts_frames_give_their_blocks_whole() {
+    fn adts_frames_give_their_blocks() {
         let block = silent_block(0);
         let data = frame(true, 1, &block);
         let blocks = adts_blocks(&Frame::parse(&data).unwrap()).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!((blocks[0].len, blocks[0].crc), (4, None));
-        let data = frame(true, 1, &[&block[..], &[0]].concat());
-        assert_eq!(
-            adts_blocks(&Frame::parse(&data).unwrap()),
-            Err(Error::invalid("bytes after a raw_data_block()"))
-        );
+        // Bytes after the block are ignored.
+        let data = frame(true, 1, &[&block[..], &[0, 0x55]].concat());
+        let blocks = adts_blocks(&Frame::parse(&data).unwrap()).unwrap();
+        assert_eq!((blocks.len(), blocks[0].len), (1, 4));
         // Two blocks one after the other, whose tags tell them apart.
         let data = frame(true, 2, &[silent_block(1), silent_block(2)].concat());
         let blocks = adts_blocks(&Frame::parse(&data).unwrap()).unwrap();
@@ -891,10 +875,9 @@ mod tests {
             2,
             &[silent_block(1), silent_block(2), vec![0]].concat(),
         );
-        assert_eq!(
-            adts_blocks(&Frame::parse(&data).unwrap()),
-            Err(Error::invalid("bytes after a raw_data_block()"))
-        );
+        let blocks = adts_blocks(&Frame::parse(&data).unwrap()).unwrap();
+        let tags: Vec<_> = blocks.iter().map(|b| b.elements[0].tag()).collect();
+        assert_eq!(tags, [1, 2]);
     }
 
     #[test]
