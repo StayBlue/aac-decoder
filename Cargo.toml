@@ -4,6 +4,12 @@ version = "0.0.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+description = "Decoder of AAC-LC, HE-AAC and HE-AAC v2 audio to 32-bit float PCM"
+repository = "https://github.com/StayBlue/aac-decoder"
+readme = "README.md"
+keywords = ["aac", "audio", "decoder", "he-aac", "codec"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+exclude = ["/fuzz", "/tests", "/.gitignore"]
 
 [dependencies]
 
