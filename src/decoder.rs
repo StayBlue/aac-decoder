@@ -12,7 +12,7 @@ use crate::raw_data_block::ics::{COEFFICIENTS, ChannelStream};
 use crate::raw_data_block::{Config, CouplingChannel, Element, RawDataBlock, adts_blocks};
 use crate::sampling_frequency::SamplingFrequency;
 use crate::sbr::{self, CORE_SAMPLES};
-use crate::{AudioSpecificConfig, Error, Sbr, quantization, stereo, tns};
+use crate::{AudioSpecificConfig, Error, Ps, Sbr, quantization, stereo, tns};
 
 /// The samples of a channel's full scale.
 //
@@ -46,6 +46,11 @@ pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 /// if it carries SBR, the stream's output is at twice the sampling
 /// frequency of its AAC LC, unless that is above 48 kHz, when the SBR
 /// keeps it.
+///
+/// A stream of one single channel element with SBR gives two channels:
+/// those of its parametric stereo, where it carries it, and its mono signal
+/// in both otherwise; unless its [`AudioSpecificConfig`] says that it
+/// carries no parametric stereo, when it gives one.
 ///
 /// The samples of the first block overlap silence, as no window sequence
 /// comes before it. The caller removes the samples that the container says
@@ -83,6 +88,9 @@ pub struct Decoder {
     noise: Noise,
     /// Whether the stream carries SBR.
     sbr: SbrMode,
+    /// Whether the configuration says that the stream carries parametric
+    /// stereo, or not, or leaves it to the stream.
+    ps: Ps,
     /// The SBR decoder of each element of the layout, at its first
     /// channel.
     sbr_elements: Vec<Option<sbr::Element>>,
@@ -135,7 +143,8 @@ impl<'a> Samples<'a> {
     /// front channels, the side, the back, and then the low frequency
     /// enhancement channels, as each lists them. Where neither gives them,
     /// they are in the order of the elements of the first
-    /// `raw_data_block()`.
+    /// `raw_data_block()`. A single channel element with parametric stereo
+    /// gives the left channel, then the right.
     pub fn channels(&self) -> usize {
         self.channels
     }
@@ -192,6 +201,7 @@ impl Decoder {
             None,
         );
         decoder.sbr = sbr;
+        decoder.ps = config.ps();
         decoder
     }
 
@@ -238,6 +248,7 @@ impl Decoder {
             couplings: Vec::new(),
             noise: Noise::default(),
             sbr: SbrMode::Implicit,
+            ps: Ps::Unsignalled,
             sbr_elements: vec![None; channels],
             sbr_couplings: Vec::new(),
             output: Vec::new(),
@@ -376,6 +387,7 @@ impl Decoder {
                 },
             };
         }
+        let channels = self.channels();
         let block_samples = self.block_samples();
         let mut output = std::mem::take(&mut self.output);
         output.clear();
@@ -412,6 +424,37 @@ impl Decoder {
             self.sbr_couplings,
         ) = before;
         Err(error)
+    }
+
+    /// The channels of the output: those of the layout, or two of a single
+    /// channel element with SBR, which parametric stereo may give, unless
+    /// the configuration says that the stream carries none.
+    //
+    // Spec reading: "the HE AAC v2 Profile decoder shall assume that PS data
+    // is available and decide the number of output channels to be two for a
+    // single channel element containing SBR data" (ISO/IEC 14496-3, clause
+    // 1.6.6.3), of a stream whose configuration does not say, as with
+    // psPresentFlag 1. It is taken of a layout of one single channel
+    // element, "a mono stream using a single channel element" (clause
+    // 1.6.6.1.2), as parametric stereo makes two channels "based on the
+    // single channel element" of channelConfiguration 1 (clause 1.6.6.2);
+    // and of a stream with SBR, whose SBR payloads carry it.
+    fn channels(&self) -> usize {
+        let Some(layout) = &self.layout else {
+            return 0;
+        };
+        match self.parametric() {
+            true => 2,
+            false => layout.channels(),
+        }
+    }
+
+    /// Whether the output is of the parametric stereo of a single channel
+    /// element, or of its mono signal in two channels.
+    fn parametric(&self) -> bool {
+        matches!(self.sbr, SbrMode::On { .. })
+            && self.ps != Ps::Absent
+            && self.layout.as_ref().is_some_and(Layout::is_single)
     }
 
     /// The samples of each channel of a block.
@@ -497,8 +540,8 @@ impl Decoder {
             }
         }
         self.couple_spectra(block, &first, &mut spectra, true);
-        // The filterbank of each channel of the output.
-        let mut core = vec![[0.0; CORE_SAMPLES]; channels];
+        // The filterbank of each channel of the layout.
+        let mut core = vec![[0.0; CORE_SAMPLES]; self.filterbanks.len()];
         for ((element, &first), &c) in block.elements.iter().zip(&first).zip(placement) {
             let Some(c) = c else { continue };
             let streams = streams(element).zip(&spectra[first..]);
@@ -544,9 +587,14 @@ impl Decoder {
             independent.push((i, coupling.as_ref(), out.to_vec()));
         }
         let mut samples = match self.sbr {
-            SbrMode::On { downsampled } => {
-                self.decode_sbr(block, placement, &core, &mut independent, downsampled)?
-            }
+            SbrMode::On { downsampled } => self.decode_sbr(
+                block,
+                placement,
+                &core,
+                &mut independent,
+                downsampled,
+                channels,
+            )?,
             _ => core.iter().map(|samples| samples.to_vec()).collect(),
         };
         // "The time domain mix of an independently switched CCE is done
@@ -556,9 +604,19 @@ impl Decoder {
                 let Some(c) = output_channel(block, placement, coupled) else {
                     continue;
                 };
+                // Spec gap: the standard does not say where an
+                // independently switched coupling channel goes of a single
+                // channel element whose output is of two channels. It goes
+                // to both.
+                let targets = match self.parametric() {
+                    true => &mut samples[..],
+                    false => &mut samples[c..=c],
+                };
                 let gain = coupling::common_gain(coupling, coupled);
-                for (sample, &x) in samples[c].iter_mut().zip(out) {
-                    *sample += gain * x;
+                for target in targets {
+                    for (sample, &x) in target.iter_mut().zip(out) {
+                        *sample += gain * x;
+                    }
                 }
             }
         }
@@ -583,12 +641,15 @@ impl Decoder {
         samples: &[[f64; CORE_SAMPLES]],
         independent: &mut [(usize, &CouplingChannel, Vec<f64>)],
         downsampled: bool,
+        channels: usize,
     ) -> Result<Vec<Vec<f64>>, Error> {
         let (rate, len) = (self.sample_rate, self.block_samples());
-        let mut output = vec![vec![0.0; len]; samples.len()];
+        let parametric = self.parametric();
+        let mut output = vec![vec![0.0; len]; channels];
         for (i, (element, &c)) in block.elements.iter().zip(placement).enumerate() {
             let Some(c) = c else { continue };
             let (payload, count) = match element {
+                Element::Single { .. } if parametric => (payload(block, i), 2),
                 Element::Single { .. } => (payload(block, i), 1),
                 Element::Pair(_) => (payload(block, i), 2),
                 // "LFE elements are decoded according to standard AAC
@@ -602,15 +663,17 @@ impl Decoder {
                 Element::Lfe { .. } => (None, 1),
                 Element::Coupling(_) => continue,
             };
+            let inputs = if parametric { 1 } else { count };
             let (Some(slot), Some(input), Some(out)) = (
                 self.sbr_elements.get_mut(c),
-                samples.get(c..c + count),
+                samples.get(c..c + inputs),
                 output.get_mut(c..c + count),
             ) else {
                 continue;
             };
             let sbr = match slot {
                 Some(sbr) if sbr.channels() == count => sbr,
+                _ if parametric => slot.insert(sbr::Element::parametric(rate, downsampled)),
                 _ => slot.insert(sbr::Element::new(count, rate, downsampled)),
             };
             let input: Vec<&[f64]> = input.iter().map(|samples| &samples[..]).collect();
@@ -672,7 +735,7 @@ impl Decoder {
     fn samples(&self) -> Samples<'_> {
         Samples {
             samples: &self.output,
-            channels: self.layout.as_ref().map_or(0, Layout::channels),
+            channels: self.channels(),
             sample_rate: self.output_rate(),
         }
     }

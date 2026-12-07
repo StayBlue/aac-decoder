@@ -368,9 +368,11 @@ fn the_first_block_decodes_as_ffmpeg_and_faad_decode_it() {
     }
 }
 
-/// `fdkaac`'s HE-AAC of one channel and two decodes to the samples that
-/// ffmpeg's decoder gives, from the first, within the 16 bits that ISO/IEC
-/// 14496-26 asks of conformance.
+/// `fdkaac`'s HE-AAC of one channel and two, and its HE-AAC v2, decode to
+/// the samples that ffmpeg's decoder gives, from the first, within the 16
+/// bits that ISO/IEC 14496-26 asks of conformance: the single channel
+/// element as two channels, of its mono signal where it carries no
+/// parametric stereo.
 #[test]
 #[ignore = "needs fdkaac and ffmpeg"]
 fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
@@ -378,28 +380,24 @@ fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
     // decoder and ffmpeg's in some frames with variable borders, where the
     // conformance sequences' reference waveforms agree with this decoder.
     let dir = TempDir::new("he");
-    for (channels, bitrate) in [(1, "32"), (2, "48")] {
+    for (channels, profile, bitrate) in [(1, "5", "32"), (2, "5", "48"), (2, "29", "32")] {
+        let name = format!("profile {profile}, {channels} channels, {bitrate} kbit/s");
         let wav = dir.0.join(format!("signal-{channels}.wav"));
         write_signal(&wav, channels);
-        let aac = dir.0.join(format!("{channels}.aac"));
+        let aac = dir.0.join(format!("{profile}-{channels}.aac"));
         run(Command::new("fdkaac")
-            .args(["-S", "-f", "2", "-p", "5", "-b", bitrate, "-o"])
+            .args(["-S", "-f", "2", "-p", profile, "-b", bitrate, "-o"])
             .arg(&aac)
             .arg(&wav));
         let (samples, _) = decode(&aac);
-        let mut ffmpeg = floats(&output(
+        let ffmpeg = floats(&output(
             Command::new("ffmpeg")
                 .args(["-v", "error", "-i"])
                 .arg(&aac)
                 .args(["-f", "f32le", "-"]),
         ));
-        if channels == 1 {
-            // ffmpeg gives one channel with SBR as two equal ones, as for
-            // parametric stereo.
-            ffmpeg = ffmpeg.chunks_exact(2).map(|pair| pair[0]).collect();
-        }
         if let Err(why) = agrees(&samples, &ffmpeg, 16) {
-            panic!("{channels} channels, {bitrate} kbit/s: {why}");
+            panic!("{name}: {why}");
         }
     }
 }

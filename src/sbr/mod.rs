@@ -26,6 +26,12 @@ use hf::{
 };
 use qmf::{ANALYSIS_BANDS, Analysis, Complex, SYNTHESIS_BANDS, Synthesis};
 
+use crate::ps::hybrid::{DELAY, SPLIT};
+use crate::ps::{self, Stereo};
+
+/// The QMF subsamples `X(k, l)` of a channel's frame.
+type Matrix = [[Complex; SYNTHESIS_BANDS]; FRAME_SUBSAMPLES];
+
 /// The samples of a channel's frame of core output.
 pub const CORE_SAMPLES: usize = FRAME_SUBSAMPLES * ANALYSIS_BANDS;
 
@@ -67,6 +73,9 @@ pub struct Element {
     /// The tables of the last header, once one is received.
     tables: Option<Tables>,
     channels: Vec<Channel>,
+    /// The parametric stereo decoder of a single channel element whose
+    /// output is of two channels.
+    stereo: Option<Box<Stereo>>,
 }
 
 impl Element {
@@ -78,18 +87,32 @@ impl Element {
             fs_sbr: 2 * fs_core,
             tables: None,
             channels: vec![Channel::new(downsampled); channels],
+            stereo: None,
         }
     }
 
-    /// The channels of the element.
+    /// The decoder of a single channel element at the core's sampling
+    /// frequency `fs_core` whose output is of two channels: by its
+    /// parametric stereo, where it sends it, or of its mono signal in both.
+    pub fn parametric(fs_core: u32, downsampled: bool) -> Self {
+        let mut element = Self::new(1, fs_core, downsampled);
+        element.stereo = Some(Box::new(Stereo::new(element.channels[0].synthesis.bands())));
+        element
+    }
+
+    /// The channels of the element's output.
     pub fn channels(&self) -> usize {
-        self.channels.len()
+        self.channels.len() + usize::from(self.stereo.is_some())
     }
 
     /// Whether what the element keeps for the next frame is within
     /// `limit` of zero.
     pub fn within(&self, limit: f64) -> bool {
         self.channels.iter().all(|channel| channel.within(limit))
+            && self
+                .stereo
+                .as_ref()
+                .is_none_or(|stereo| stereo.within(limit))
     }
 
     /// Decodes a frame of the element: its channels' core output `input`,
@@ -107,45 +130,90 @@ impl Element {
             Some(payload) => self.read(payload, pair)?,
             None => None,
         };
-        let Some((data, reset)) = frame else {
-            for ((channel, input), output) in self.channels.iter_mut().zip(input).zip(output) {
-                channel.decode(input, None, output);
+        let ps = match (&mut self.stereo, &frame, payload) {
+            (Some(stereo), Some((data, _)), Some(payload)) => match &data.ps {
+                Some(bits) => stereo.read(&mut BitReader::bits(payload.data, bits.clone()))?,
+                None => None,
+            },
+            _ => None,
+        };
+        let mut x: Box<Matrix> = Box::new([[Complex::ZERO; SYNTHESIS_BANDS]; FRAME_SUBSAMPLES]);
+        let mut decoded = Vec::with_capacity(self.channels.len());
+        match &frame {
+            None => {
+                for (channel, input) in self.channels.iter_mut().zip(input) {
+                    decoded.push(channel.decode(input, None, &mut x));
+                    if self.stereo.is_none() {
+                        channel.synthesize(&x, output[decoded.len() - 1]);
+                    }
+                }
             }
-            return Ok(());
-        };
-        let Some(tables) = &self.tables else {
-            unreachable!("a frame is read with the tables of a header");
-        };
-        let bands = &tables.bands;
-        let values: Vec<Dequantized> = if data.coupling {
-            let [first, second] = &mut self.channels[..] else {
+            Some((data, reset)) => {
+                let Some(tables) = &self.tables else {
+                    unreachable!("a frame is read with the tables of a header");
+                };
+                let values = Self::values(&mut self.channels, data, &tables.bands);
+                let channels = self.channels.iter_mut().zip(&data.channels).zip(&values);
+                for (((channel, data), values), input) in channels.zip(input) {
+                    let frame = Frame {
+                        data,
+                        values,
+                        tables,
+                        reset: *reset,
+                    };
+                    decoded.push(channel.decode(input, Some(frame), &mut x));
+                    if self.stereo.is_none() {
+                        channel.synthesize(&x, output[decoded.len() - 1]);
+                    }
+                }
+            }
+        }
+        if let (Some(stereo), [channel], [(ahead, sbr_end)], [left, right]) = (
+            &mut self.stereo,
+            &mut self.channels[..],
+            &decoded[..],
+            output,
+        ) {
+            let subsamples = ps::Subsamples {
+                x: &x,
+                ahead: *ahead,
+                sbr_end: *sbr_end,
+            };
+            stereo.decode(
+                &subsamples,
+                ps.as_ref(),
+                &mut channel.synthesis,
+                left,
+                right,
+            );
+        }
+        Ok(())
+    }
+
+    /// The dequantized envelopes and noise floors of each channel of
+    /// `data`, decoded from those of the frame before.
+    fn values(
+        channels: &mut [Channel],
+        data: &ElementData,
+        bands: &BandTables,
+    ) -> Vec<Dequantized> {
+        if data.coupling {
+            let [first, second] = channels else {
                 unreachable!("only a pair is coupled");
             };
             let levels = Scalefactors::decode(&data.channels[0], bands, &first.previous, 1);
             let balances = Scalefactors::decode(&data.channels[1], bands, &second.previous, 2);
             first.previous = levels.last(&data.channels[0]);
             second.previous = balances.last(&data.channels[1]);
-            Dequantized::coupled(&levels, &balances, &data.channels[0]).to_vec()
-        } else {
-            let mut values = Vec::with_capacity(self.channels.len());
-            for (channel, data_channel) in self.channels.iter_mut().zip(&data.channels) {
-                let decoded = Scalefactors::decode(data_channel, bands, &channel.previous, 1);
-                channel.previous = decoded.last(data_channel);
-                values.push(Dequantized::single(&decoded, data_channel));
-            }
-            values
-        };
-        let channels = self.channels.iter_mut().zip(&data.channels).zip(&values);
-        for (((channel, data), values), (input, output)) in channels.zip(input.iter().zip(output)) {
-            let frame = Frame {
-                data,
-                values,
-                tables,
-                reset,
-            };
-            channel.decode(input, Some(frame), output);
+            return Dequantized::coupled(&levels, &balances, &data.channels[0]).to_vec();
         }
-        Ok(())
+        let mut values = Vec::with_capacity(channels.len());
+        for (channel, data_channel) in channels.iter_mut().zip(&data.channels) {
+            let decoded = Scalefactors::decode(data_channel, bands, &channel.previous, 1);
+            channel.previous = decoded.last(data_channel);
+            values.push(Dequantized::single(&decoded, data_channel));
+        }
+        values
     }
 
     /// Reads `sbr_extension_data()` from `payload`, and returns its
@@ -281,10 +349,16 @@ impl Channel {
             && self.adjuster.q_temp.iter().flatten().all(real)
     }
 
-    /// Decodes a frame of the channel, its core output `input` into
-    /// `output`, by the SBR `frame` sent for it, or upsampled where none
-    /// is.
-    fn decode(&mut self, input: &[f64], frame: Option<Frame<'_>>, output: &mut [f64]) {
+    /// Decodes a frame of the channel, its core output `input` into `x`,
+    /// its QMF subsamples for the synthesis bank, by the SBR `frame` sent
+    /// for it, or upsampled where none is; and gives the lower subbands of
+    /// the 6 subsamples after them, and `kx + M`.
+    fn decode(
+        &mut self,
+        input: &[f64],
+        frame: Option<Frame<'_>>,
+        x: &mut Matrix,
+    ) -> ([[Complex; SPLIT]; DELAY], usize) {
         let mut w = [[Complex::ZERO; ANALYSIS_BANDS]; FRAME_SUBSAMPLES];
         for (w, input) in w.iter_mut().zip(input.chunks_exact(ANALYSIS_BANDS)) {
             *w = self.analysis.analyze(input);
@@ -341,13 +415,8 @@ impl Channel {
             None => (0, 0),
         };
         // X (4.6.18.5): the low band, and the SBR range of Y' then Y.
-        let bands = self.synthesis.bands();
-        for (l, output) in output
-            .chunks_exact_mut(bands)
-            .enumerate()
-            .take(FRAME_SUBSAMPLES)
-        {
-            let mut x = [Complex::ZERO; SYNTHESIS_BANDS];
+        for (l, x) in x.iter_mut().enumerate() {
+            *x = [Complex::ZERO; SYNTHESIS_BANDS];
             let row = &x_low[l + T_HF_ADJ];
             if l < self.l_temp {
                 x[..self.kx].copy_from_slice(&row[..self.kx]);
@@ -357,8 +426,12 @@ impl Channel {
                 x[..kx].copy_from_slice(&row[..kx]);
                 x[kx..kx + m].copy_from_slice(&y[l + T_HF_ADJ][kx..kx + m]);
             }
-            self.synthesis.synthesize(&x[..bands], output);
         }
+        // The lower subbands of XLow after the frame, which the hybrid
+        // filters of parametric stereo look ahead to (Annex 8.A.3).
+        let ahead = std::array::from_fn(|i| {
+            std::array::from_fn(|k| x_low[FRAME_SUBSAMPLES + T_HF_ADJ + i][k])
+        });
         self.w.copy_from_slice(&w[FRAME_SUBSAMPLES - T_HF_GEN..]);
         self.y.copy_from_slice(&y[FRAME_SUBSAMPLES..]);
         // Spec gap: the standard gives kx', M' and lTemp after a frame of
@@ -366,5 +439,14 @@ impl Channel {
         // takes the whole low band of the frame before, as the upsampled
         // frame did, and X no SBR range of it.
         (self.kx, self.m, self.l_temp) = (kx, m, l_temp);
+        (ahead, kx + m)
+    }
+
+    /// Synthesizes the subsamples `x` into `output`.
+    fn synthesize(&mut self, x: &Matrix, output: &mut [f64]) {
+        let bands = self.synthesis.bands();
+        for (x, output) in x.iter().zip(output.chunks_exact_mut(bands)) {
+            self.synthesis.synthesize(&x[..bands], output);
+        }
     }
 }

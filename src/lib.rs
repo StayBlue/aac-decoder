@@ -63,6 +63,7 @@ mod huffman;
 mod layout;
 mod noise;
 mod program_config;
+mod ps;
 mod quantization;
 // Parts of it that only `internals` reads until the decoder reads them.
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]

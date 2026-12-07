@@ -36,6 +36,9 @@ pub const MAX_ENVELOPE_BANDS: usize = 48;
 /// `bs_extension_id` of parametric stereo (Table 4.118).
 pub const EXTENSION_ID_PS: u32 = 2;
 
+/// `bs_extension_id` of the SBR enhancements, eSBR (Table 4.118).
+pub const EXTENSION_ID_ESBR: u32 = 3;
+
 /// The fields of an `sbr_header()` (Table 4.68), those of
 /// `bs_header_extra_1` and `bs_header_extra_2` at their defaults where it
 /// does not send them.
@@ -507,15 +510,26 @@ impl ElementData {
             // Spec reading: each sbr_extension() but those of parametric
             // stereo and of eSBR (Table 8.A.1) is bs_fill_bits to the end of
             // the extended data. That of parametric stereo is read where it
-            // is decoded; eSBR, which this decoder does not decode, is
-            // skipped as an unknown extension, so that the frame decodes as
-            // the SBR of 4.6.18 alone, as with no esbr_data() (ISO/IEC
-            // 14496-26, 7.17.2.1).
-            if end - r.position() > 7 {
-                let id = r.read(2)?;
-                if id == EXTENSION_ID_PS && !pair {
-                    ps = Some(r.position()..end);
+            // is decoded, and only the first, as "only one SBR bitstream
+            // element of type EXTENSION_ID_PS may be present" (ISO/IEC
+            // 14496-26, 7.18.1.3); what follows it is left alone. eSBR,
+            // which this decoder does not decode, is read past, so that the
+            // frame decodes as the SBR of 4.6.18 alone, as with no
+            // esbr_data() (ISO/IEC 14496-26, 7.17.2.1).
+            while end.saturating_sub(r.position()) > 7 {
+                match r.read(2)? {
+                    EXTENSION_ID_PS if !pair => {
+                        ps = Some(r.position()..end);
+                        break;
+                    }
+                    EXTENSION_ID_ESBR if !pair => skip_esbr(r)?,
+                    _ => break,
                 }
+            }
+            if r.position() > end {
+                return Err(Error::invalid(
+                    "an esbr_data() longer than its sbr_extension()",
+                ));
             }
             r.skip(end - r.position())?;
         }
@@ -525,6 +539,25 @@ impl ElementData {
             ps,
         })
     }
+}
+
+/// Reads past the `esbr_data(ID_SCE, 0)` of a single channel element
+/// (Annex 8.A.2, Table 8.A.2).
+fn skip_esbr(r: &mut BitReader<'_>) -> Result<(), Error> {
+    r.read_bool()?; // bs_sbr_preprocessing
+    let mut bits = 2;
+    if !r.read_bool()? {
+        // sbrPatchingMode[0] 0: sbrOversamplingFlag[0], and
+        // sbrPitchInBinsFlag[0] with sbrPitchInBins[0].
+        r.read_bool()?;
+        bits += 2;
+        if r.read_bool()? {
+            r.skip(7)?;
+            bits += 7;
+        }
+    }
+    // esbr_fill_bits, to 6 bits.
+    r.skip(6usize.saturating_sub(bits))
 }
 
 #[cfg(test)]

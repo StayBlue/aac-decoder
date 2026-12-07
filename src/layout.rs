@@ -75,6 +75,14 @@ impl Layout {
         Self::Order(block.elements.iter().filter_map(kind).collect())
     }
 
+    /// Whether it is of a single channel element alone.
+    pub fn is_single(&self) -> bool {
+        match self {
+            Self::Order(kinds) => kinds[..] == [Kind::Single],
+            Self::Program(elements) => matches!(elements[..], [(Kind::Single, _)]),
+        }
+    }
+
     /// The channels of the output.
     pub fn channels(&self) -> usize {
         match self {

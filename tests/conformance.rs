@@ -828,6 +828,40 @@ fn al_sequences_decode_to_their_reference_waveforms() {
     assert_eq!(passed.len(), 180);
 }
 
+/// Decodes the packets of the MP4 sequence `stream` of `name`, of
+/// `config`: its samples, interleaved, their channels and their sampling
+/// frequency.
+fn decode_stream(
+    stream: &Stream,
+    config: &AudioSpecificConfig,
+    name: &str,
+) -> (Vec<f32>, usize, u32) {
+    let mut decoder = Decoder::new(config);
+    let mut output = Vec::new();
+    let (mut channels, mut sample_rate) = (0, 0);
+    for (i, packet) in packets(stream).iter().enumerate() {
+        let samples = decoder
+            .decode(packet)
+            .unwrap_or_else(|e| panic!("{name}, packet {i}: {e}"));
+        (channels, sample_rate) = (samples.channels(), samples.sample_rate());
+        output.extend_from_slice(samples.interleaved());
+    }
+    (output, channels, sample_rate)
+}
+
+/// The largest difference of `output` from `reference`, and the RMS of the
+/// difference, in units of 16-bit PCM samples, with `output` clamped to the
+/// references' range: of 24-bit integers, they saturate at full scale,
+/// which the decoder's output may pass.
+fn sbr_difference(output: &[f32], reference: &Wav) -> (f64, f64) {
+    let top = 1.0 - 2f64.powi(-23);
+    let output: Vec<f64> = (output.iter())
+        .map(|&x| f64::from(x).clamp(-1.0, top))
+        .collect();
+    let difference = Difference::of(&output, &reference.samples);
+    (difference.max * 32768.0, difference.rms * 32768.0)
+}
+
 /// The limits of Table 92 on the largest difference and the RMS of the
 /// difference from the reference, in units of 16-bit PCM samples (clause
 /// 7.17.2.2), of the SBR sequences of `tool`; those with none are held to
@@ -864,7 +898,7 @@ fn sbr_sequences_decode_to_their_reference_waveforms() {
             if !name.starts_with("al_sbr") {
                 return false;
             }
-            // Parametric stereo, not yet decoded, and enhanced SBR, of no
+            // Parametric stereo, of its own test, and enhanced SBR, of no
             // reference waveforms.
             if name.starts_with("al_sbr_ps") || name.starts_with("al_sbr_esbr") {
                 skipped.push(name.to_owned());
@@ -878,15 +912,17 @@ fn sbr_sequences_decode_to_their_reference_waveforms() {
         let name = stem(&stream.file).to_owned();
         let config =
             AudioSpecificConfig::parse(&stream.extradata).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let mut decoder = Decoder::new(&config);
-        let mut output = Vec::new();
-        let (mut channels, mut sample_rate) = (0, 0);
-        for (i, packet) in packets(stream).iter().enumerate() {
-            let samples = decoder
-                .decode(packet)
-                .unwrap_or_else(|e| panic!("{name}, packet {i}: {e}"));
-            (channels, sample_rate) = (samples.channels(), samples.sample_rate());
-            output.extend_from_slice(samples.interleaved());
+        let (mut output, mut channels, sample_rate) = decode_stream(stream, &config, &name);
+        if channels == 2 && config.channels() == 1 {
+            // The decoder gives a single channel element with SBR as two
+            // channels, the mono signal in both where it carries no
+            // parametric stereo (ISO/IEC 14496-3, clause 1.6.6.3).
+            let pairs = output.chunks_exact(2);
+            assert!(
+                pairs.clone().all(|p| p[0] == p[1]),
+                "{name}: channels differ"
+            );
+            (output, channels) = (pairs.map(|p| p[0]).collect(), 1);
         }
         let reference = match name.strip_prefix("al_sbr_gen_") {
             // The variants of a program_config_element() share the
@@ -907,14 +943,7 @@ fn sbr_sequences_decode_to_their_reference_waveforms() {
         assert_eq!(sample_rate, expected.output, "{name}");
         // The references start with the output.
         assert_eq!(output.len(), reference.samples.len(), "{name}");
-        // The references, of 24-bit integers, saturate at full scale, which
-        // the decoder's output may pass.
-        let top = 1.0 - 2f64.powi(-23);
-        let output: Vec<f64> = (output.iter())
-            .map(|&x| f64::from(x).clamp(-1.0, top))
-            .collect();
-        let difference = Difference::of(&output, &reference.samples);
-        let (max, rms) = (difference.max * 32768.0, difference.rms * 32768.0);
+        let (max, rms) = sbr_difference(&output, &reference);
         let tool = name.split('_').nth(2).unwrap();
         let (max_limit, rms_limit) = sbr_limits(tool);
         let pass = max <= max_limit && rms <= rms_limit;
@@ -931,10 +960,92 @@ fn sbr_sequences_decode_to_their_reference_waveforms() {
     }
     skipped.sort();
     eprintln!(
-        "skipped, of parametric stereo or enhanced SBR: {} sequences: {skipped:?}",
+        "skipped, of parametric stereo, tested apart, or enhanced SBR: {} sequences: {skipped:?}",
         skipped.len()
     );
     eprintln!("passed: {} sequences", results.len() - failed.len());
     assert!(failed.is_empty(), "failed: {failed:?}");
     assert_eq!(results.len(), 69);
+}
+
+/// The limits of Table 93 on the largest difference and the RMS of the
+/// difference from the reference, in units of 16-bit PCM samples, of the
+/// unrestricted decoding of parametric stereo of sequence `number`; those
+/// with none are held to the tightest, of 00.
+fn ps_limits(number: u32) -> (f64, f64) {
+    match number {
+        1 => (12.0, 1.8),
+        2 => (30.0, 3.6),
+        _ => (8.0, 1.7),
+    }
+}
+
+/// The MP4 sequences of parametric stereo (`al_sbr_ps_<nn>_new`, and the
+/// signalling variants of 03, Table 93) decode to the reference waveforms
+/// of the unrestricted parametric stereo tool (`al_sbr_ps_<nn>_ur`), within
+/// the limits of Table 93, or within those of 00, the tightest, where it
+/// gives none. Those without the suffix `_new`, "non-conformant and
+/// therefore deprecated" (clause 7.18.2.4), are skipped and listed.
+//
+// As of SBR, the reference waveforms stand in for the reference decoder of
+// clause 7.18.2.3.
+#[test]
+#[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
+fn ps_sequences_decode_to_their_reference_waveforms() {
+    let annex = annex();
+    let mut skipped = Vec::new();
+    let files: Vec<PathBuf> = files(&annex.join("compressedMp4"), "mp4")
+        .into_iter()
+        .filter(|f| {
+            let name = stem(f);
+            if !name.starts_with("al_sbr_ps") {
+                return false;
+            }
+            if !name.ends_with("_new") && !name.contains("_sig") {
+                skipped.push(name.to_owned());
+                return false;
+            }
+            true
+        })
+        .collect();
+    let streams = probe(&files);
+    let results = in_parallel(&streams, |stream| {
+        let name = stem(&stream.file).to_owned();
+        let config =
+            AudioSpecificConfig::parse(&stream.extradata).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (output, channels, sample_rate) = decode_stream(stream, &config, &name);
+        let number: u32 = name["al_sbr_ps_".len()..][..2].parse().unwrap();
+        let reference = reference_in(
+            &annex.join("referencesWav/add-opt"),
+            &format!("al_sbr_ps_{number:02}_ur"),
+            &config,
+        );
+        assert_eq!(
+            (reference.channels, reference.sample_rate),
+            (channels, sample_rate),
+            "{name}"
+        );
+        assert_eq!(output.len(), reference.samples.len(), "{name}");
+        let (max, rms) = sbr_difference(&output, &reference);
+        let (max_limit, rms_limit) = ps_limits(number);
+        let pass = max <= max_limit && rms <= rms_limit;
+        (name, format!("maxDiff {max:.3}, RMS {rms:.4}"), pass)
+    });
+    let mut results = results;
+    results.sort();
+    let mut failed = Vec::new();
+    for (name, report, pass) in &results {
+        eprintln!("{name}: {report}");
+        if !pass {
+            failed.push(name);
+        }
+    }
+    skipped.sort();
+    eprintln!(
+        "skipped, deprecated: {} sequences: {skipped:?}",
+        skipped.len()
+    );
+    eprintln!("passed: {} sequences", results.len() - failed.len());
+    assert!(failed.is_empty(), "failed: {failed:?}");
+    assert_eq!(results.len(), 9);
 }

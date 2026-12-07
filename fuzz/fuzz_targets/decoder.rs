@@ -28,7 +28,9 @@ fuzz_target!(|data: &[u8]| {
         let (block, after) = after.split_at(len.min(after.len()));
         rest = after;
         if let Ok(samples) = decoder.decode(block) {
-            assert_eq!(samples.channels(), config.channels());
+            // A single channel with SBR gives two.
+            let channels = samples.channels();
+            assert!(channels == config.channels() || (config.channels(), channels) == (1, 2));
             // SBR doubles the sampling frequency, and the samples, or keeps
             // both.
             let rate = samples.sample_rate();
