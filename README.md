@@ -8,7 +8,7 @@ It reads ADTS frames, or raw AAC packets with the `AudioSpecificConfig` that a c
 
 ```toml
 [dependencies]
-aac-decoder = "0.0.1"
+aac-decoder = "0.0.2"
 ```
 
 ```rust

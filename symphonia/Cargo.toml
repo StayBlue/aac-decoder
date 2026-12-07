@@ -11,5 +11,5 @@ keywords = ["aac", "symphonia", "audio", "decoder", "he-aac"]
 categories = ["multimedia::audio", "multimedia::encoding"]
 
 [dependencies]
-aac-decoder = { path = "..", version = "0.0.1" }
+aac-decoder = { path = "..", version = "0.0.2" }
 symphonia-core = "0.6"
