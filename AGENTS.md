@@ -115,9 +115,14 @@ waveform. 14496-26 is a source for testing only; how to decode comes from
   that output, not the file's format.
 - A test sequence for a tool the decoder does not implement, such as the low
   power SBR decoder or 960-sample frames, is skipped and listed as skipped.
+- Where a reference waveform needs a reading of ISO/IEC 13818-7 or 14496-3
+  other than their printed text, the reference waveform decides, and the
+  code says so with a `Spec reading:` marker that names the test.
 
 *User, 2026-12-06, when ISO/IEC 14496-26:2024 was given: the wording was
-proposed by the agent and approved by the user.*
+proposed by the agent and approved by the user. User, 2026-12-07, when the
+coupling gain's reading was settled: the last item was proposed by the agent
+and approved by the user.*
 
 ## Decoders as oracles
 
@@ -127,13 +132,16 @@ conformance test sequence covers a case, such as streams from the encoders
 under "Test streams". The output is compared within a stated tolerance, not
 bit for bit, as the standards do not define a bit-exact output. Where they
 disagree with each other, with a reference waveform or with the standard, the
-standard decides, and the code says so with a `Spec reading:` marker. Record
-the versions the evidence and the references were taken with (currently ffmpeg
+reference waveform decides where one covers the case, and the standard
+otherwise, and the code says so with a `Spec reading:` marker. Record the
+versions the evidence and the references were taken with (currently ffmpeg
 n9.1 and FAAD2 2.11.4) in `EVIDENCE.md`, and update them when they are taken
 again with other versions.
 
 *User, 2026-12-06, when the project was started: the wording was proposed by
-the agent and approved by the user.*
+the agent and approved by the user. User, 2026-12-07, when the coupling
+gain's reading was settled: who decides where a reference waveform covers
+the case was proposed by the agent and approved by the user.*
 
 ## Test streams
 
