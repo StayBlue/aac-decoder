@@ -9,16 +9,16 @@ repository = "https://github.com/StayBlue/aac-decoder"
 readme = "README.md"
 keywords = ["aac", "audio", "decoder", "he-aac", "codec"]
 categories = ["multimedia::audio", "multimedia::encoding"]
-exclude = ["/.github", "/.gitignore", "/conformance", "/fuzz", "/rust-toolchain.toml"]
+exclude = ["/.github", "/.gitignore", "/conformance", "/fuzz", "/rust-toolchain.toml", "/symphonia"]
 
 [dependencies]
 
 [workspace]
-members = [".", "conformance"]
+members = [".", "conformance", "symphonia"]
 # Plain `cargo test` stays fast and hermetic; run the checks that need the
 # conformance sequences and other programs with `cargo test --workspace` or
 # `-p aac-decoder-conformance`.
-default-members = ["."]
+default-members = [".", "symphonia"]
 
 [features]
 # `aac_decoder::internals`, for aac-decoder-conformance and the fuzz

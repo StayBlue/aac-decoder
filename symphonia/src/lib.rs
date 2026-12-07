@@ -1,0 +1,543 @@
+// Copyright (c) 2026 StayBlue
+// SPDX-License-Identifier: MIT
+
+//! A decoder of AAC-LC, HE-AAC and HE-AAC v2 for Symphonia, backed by
+//! [`aac_decoder`].
+//!
+//! Register [`AacDecoder`] in a [`CodecRegistry`], ahead of any other
+//! decoder of AAC, and make decoders of AAC tracks from it:
+//!
+//! ```
+//! use aac_decoder_symphonia::AacDecoder;
+//! use symphonia_core::codecs::registry::CodecRegistry;
+//! use symphonia_core::common::Tier;
+//!
+//! let mut codecs = CodecRegistry::new();
+//! codecs.register_audio_decoder_at_tier::<AacDecoder>(Tier::Preferred);
+//! ```
+//!
+//! [`CodecRegistry`]: symphonia_core::codecs::registry::CodecRegistry
+
+use aac_decoder::adts::Frame;
+use aac_decoder::{AudioSpecificConfig, Decoder, Error, Speaker, Unsupported};
+use symphonia_core::audio::sample::SampleFormat;
+use symphonia_core::audio::{
+    Audio, AudioBuffer, AudioMut, AudioSpec, Channels, GenericAudioBufferRef, Position,
+};
+use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia_core::codecs::audio::well_known::profiles::{
+    CODEC_PROFILE_AAC_HE, CODEC_PROFILE_AAC_HE_V2, CODEC_PROFILE_AAC_LC,
+};
+use symphonia_core::codecs::audio::{
+    AudioCodecParameters, AudioDecoder, AudioDecoderOptions, FinalizeResult,
+};
+use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
+use symphonia_core::codecs::{CodecInfo, CodecProfileInfo};
+use symphonia_core::errors::{Error as SymphoniaError, Result};
+use symphonia_core::packet::PacketRef;
+
+const CODEC_INFO: CodecInfo = CodecInfo {
+    short_name: "aac",
+    long_name: "Advanced Audio Coding (aac-decoder)",
+    profiles: &[
+        CodecProfileInfo {
+            profile: CODEC_PROFILE_AAC_LC,
+            short_name: "LC",
+            long_name: "Low Complexity",
+        },
+        CodecProfileInfo {
+            profile: CODEC_PROFILE_AAC_HE,
+            short_name: "HE-AAC",
+            long_name: "High Efficiency",
+        },
+        CodecProfileInfo {
+            profile: CODEC_PROFILE_AAC_HE_V2,
+            short_name: "HE-AAC v2",
+            long_name: "High Efficiency v2",
+        },
+    ],
+};
+
+/// A Symphonia [`AudioDecoder`] of AAC-LC, alone, with SBR (HE-AAC), or
+/// with SBR and parametric stereo (HE-AAC v2).
+///
+/// A track whose codec parameters carry extra data, the
+/// `AudioSpecificConfig` that containers such as MP4 and Matroska give,
+/// has packets of one `raw_data_block()` each. A track without it has
+/// packets of one ADTS frame each, whose first header describes the
+/// stream; bytes after the frame are ignored.
+///
+/// The samples are 32-bit floats at full scale 1.0. Where the stream's
+/// channel configuration names its speakers, the channels are positioned:
+/// [`Channels::Positioned`]. Otherwise, where a `program_config_element()`
+/// or the first `raw_data_block()` gives them, they are discrete:
+/// [`Channels::Discrete`], in the order that
+/// [`Samples::channels`](aac_decoder::Samples::channels) describes.
+///
+/// The codec parameters may describe the stream only in part before the
+/// first packet is decoded: where a stream signals SBR only in its
+/// packets, its first packet doubles the sampling frequency. After each
+/// packet, [`AudioDecoder::codec_params`] gives the sampling frequency and
+/// the channels of its samples. A stream of ADTS frames may change both
+/// where a header describes another stream.
+///
+/// With gapless decoding, the default, a packet's `trim_start` and
+/// `trim_end`, taken as numbers of samples of each channel of its output,
+/// are removed from the start and the end of that output.
+///
+/// After an error, the next packet decodes as if the packet that gave it
+/// had been left out of the stream.
+pub struct AacDecoder {
+    params: AudioCodecParameters,
+    gapless: bool,
+    stream: Stream,
+    buffer: AudioBuffer<f32>,
+}
+
+/// How a track's packets carry its stream.
+enum Stream {
+    /// As `raw_data_block()`s, which the `AudioSpecificConfig` that made
+    /// `initial` describes.
+    Config { initial: Decoder, decoder: Decoder },
+    /// As ADTS frames, whose first header makes the decoder.
+    Adts(Option<Decoder>),
+}
+
+impl AacDecoder {
+    /// A decoder of the track that `params` describes.
+    ///
+    /// Fails where the codec is not AAC, or where its extra data is not an
+    /// `AudioSpecificConfig` of what this decoder decodes.
+    pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
+        if params.codec != CODEC_ID_AAC {
+            return Err(SymphoniaError::Unsupported("aac: the codec is not AAC"));
+        }
+        let stream = match &params.extra_data {
+            Some(extra_data) => {
+                let config = AudioSpecificConfig::parse(extra_data).map_err(error)?;
+                let initial = Decoder::new(&config);
+                Stream::Config {
+                    decoder: initial.clone(),
+                    initial,
+                }
+            }
+            None => Stream::Adts(None),
+        };
+        let mut params = params.clone();
+        params.sample_format = Some(SampleFormat::F32);
+        Ok(Self {
+            params,
+            gapless: opts.gapless,
+            stream,
+            buffer: AudioBuffer::default(),
+        })
+    }
+
+    /// Decodes `data`: a `raw_data_block()`, or an ADTS frame where the
+    /// track gives no `AudioSpecificConfig`.
+    fn decode_data(&mut self, data: &[u8]) -> std::result::Result<(), Error> {
+        let samples = match &mut self.stream {
+            Stream::Config { decoder, .. } => decoder.decode(data)?,
+            Stream::Adts(decoder) => {
+                let frame = Frame::parse(data)?;
+                let decoder = decoder.get_or_insert_with(|| Decoder::from_adts(frame.header()));
+                decoder.decode_adts(&frame)?
+            }
+        };
+        render(
+            &mut self.buffer,
+            samples.interleaved(),
+            samples.channels(),
+            samples.speakers(),
+            samples.sample_rate(),
+        );
+        self.params.sample_rate = Some(samples.sample_rate());
+        if samples.channels() > 0 {
+            self.params.channels = Some(self.buffer.spec().channels().clone());
+        }
+        Ok(())
+    }
+}
+
+impl AudioDecoder for AacDecoder {
+    fn reset(&mut self) {
+        match &mut self.stream {
+            Stream::Config { initial, decoder } => *decoder = initial.clone(),
+            Stream::Adts(decoder) => *decoder = None,
+        }
+        self.buffer.clear();
+    }
+
+    fn codec_info(&self) -> &CodecInfo {
+        &CODEC_INFO
+    }
+
+    fn codec_params(&self) -> &AudioCodecParameters {
+        &self.params
+    }
+
+    fn decode_ref(&mut self, packet: &PacketRef<'_>) -> Result<GenericAudioBufferRef<'_>> {
+        if let Err(e) = self.decode_data(packet.data) {
+            self.buffer.clear();
+            return Err(error(e));
+        }
+        if self.gapless {
+            let frames = self.buffer.frames();
+            let start = usize::try_from(packet.trim_start.get()).map_or(frames, |s| s.min(frames));
+            let end = usize::try_from(packet.trim_end.get()).map_or(frames, |e| e.min(frames));
+            self.buffer.trim(start, end.min(frames - start));
+        }
+        Ok(GenericAudioBufferRef::from(&self.buffer))
+    }
+
+    fn finalize(&mut self) -> FinalizeResult {
+        FinalizeResult::default()
+    }
+
+    fn last_decoded(&self) -> GenericAudioBufferRef<'_> {
+        GenericAudioBufferRef::from(&self.buffer)
+    }
+}
+
+impl RegisterableAudioDecoder for AacDecoder {
+    fn try_registry_new(
+        params: &AudioCodecParameters,
+        opts: &AudioDecoderOptions,
+    ) -> Result<Box<dyn AudioDecoder>> {
+        Ok(Box::new(Self::try_new(params, opts)?))
+    }
+
+    fn supported_codecs() -> &'static [SupportedAudioCodec] {
+        &[SupportedAudioCodec {
+            id: CODEC_ID_AAC,
+            info: CODEC_INFO,
+        }]
+    }
+}
+
+/// Symphonia's error for `error`.
+fn error(error: Error) -> SymphoniaError {
+    match error {
+        Error::Truncated => SymphoniaError::DecodeError("aac: the data ends within its syntax"),
+        Error::Invalid(invalid) => SymphoniaError::DecodeError(invalid.reason()),
+        Error::Unsupported(unsupported) => SymphoniaError::Unsupported(match unsupported {
+            Unsupported::Profile(_) => "aac: an MPEG-2 AAC profile other than Low Complexity",
+            Unsupported::ObjectType(_) => "aac: an audio object type other than AAC LC, SBR and PS",
+            Unsupported::FrameLength(_) => "aac: frames of other than 1024 samples",
+            Unsupported::CoreCoder => "aac: AAC that depends on a core coder",
+            _ => "aac: a tool that aac-decoder does not decode",
+        }),
+        _ => SymphoniaError::DecodeError("aac: the data could not be decoded"),
+    }
+}
+
+/// Symphonia's position of `speaker`, in a configuration that has
+/// `rear_surround` speakers or not.
+//
+// The surround speakers of 5.1 are Symphonia's rear speakers, as in its
+// MPEG layouts, unless the configuration also has rear surround speakers
+// (7.1 Back), when they are its side speakers.
+fn position(speaker: Speaker, rear_surround: bool) -> Option<Position> {
+    Some(match speaker {
+        Speaker::FrontCenter => Position::FRONT_CENTER,
+        Speaker::FrontLeft => Position::FRONT_LEFT,
+        Speaker::FrontRight => Position::FRONT_RIGHT,
+        Speaker::FrontLeftCenter => Position::FRONT_LEFT_CENTER,
+        Speaker::FrontRightCenter => Position::FRONT_RIGHT_CENTER,
+        Speaker::SurroundLeft if rear_surround => Position::SIDE_LEFT,
+        Speaker::SurroundRight if rear_surround => Position::SIDE_RIGHT,
+        Speaker::SurroundLeft => Position::REAR_LEFT,
+        Speaker::SurroundRight => Position::REAR_RIGHT,
+        Speaker::SideSurroundLeft => Position::SIDE_LEFT,
+        Speaker::SideSurroundRight => Position::SIDE_RIGHT,
+        Speaker::RearSurroundLeft => Position::REAR_LEFT,
+        Speaker::RearSurroundRight => Position::REAR_RIGHT,
+        Speaker::RearCenter => Position::REAR_CENTER,
+        Speaker::LowFrequency | Speaker::LowFrequencyLeft => Position::LFE1,
+        Speaker::LowFrequencyRight => Position::LFE2,
+        Speaker::TopFrontCenter => Position::TOP_FRONT_CENTER,
+        Speaker::TopFrontLeft => Position::TOP_FRONT_LEFT,
+        Speaker::TopFrontRight => Position::TOP_FRONT_RIGHT,
+        Speaker::TopSideLeft => Position::TOP_SIDE_LEFT,
+        Speaker::TopSideRight => Position::TOP_SIDE_RIGHT,
+        Speaker::TopCenter => Position::TOP_CENTER,
+        Speaker::TopRearLeft => Position::TOP_REAR_LEFT,
+        Speaker::TopRearRight => Position::TOP_REAR_RIGHT,
+        Speaker::TopRearCenter => Position::TOP_REAR_CENTER,
+        Speaker::BottomFrontCenter => Position::BOTTOM_FRONT_CENTER,
+        Speaker::BottomFrontLeft => Position::BOTTOM_FRONT_LEFT,
+        Speaker::BottomFrontRight => Position::BOTTOM_FRONT_RIGHT,
+        _ => return None,
+    })
+}
+
+/// The `count` channels of `speakers`, where given, in Symphonia, and the
+/// plane of each, in the order of the decoder's channels.
+fn channels(count: usize, speakers: Option<&[Speaker]>) -> (Channels, Vec<usize>) {
+    let discrete = || {
+        let channels = u16::try_from(count).unwrap_or(u16::MAX);
+        (Channels::Discrete(channels), (0..count).collect())
+    };
+    let Some(speakers) = speakers.filter(|speakers| speakers.len() == count) else {
+        return discrete();
+    };
+    let rear_surround = speakers.contains(&Speaker::RearSurroundLeft);
+    let mut mask = Position::empty();
+    let mut positions = Vec::with_capacity(speakers.len());
+    for &speaker in speakers {
+        match position(speaker, rear_surround) {
+            Some(position) if !mask.intersects(position) => {
+                mask |= position;
+                positions.push(position);
+            }
+            _ => return discrete(),
+        }
+    }
+    // Symphonia's planes are in the order of the positions' bits.
+    let planes = positions
+        .iter()
+        .map(|p| (mask.bits() & (p.bits() - 1)).count_ones() as usize)
+        .collect();
+    (Channels::Positioned(mask), planes)
+}
+
+/// Puts `interleaved`, the samples of `count` channels of `speakers`, where
+/// given, at `rate` Hz, in `buffer`, which it remakes where their channels,
+/// sampling frequency or number need it.
+fn render(
+    buffer: &mut AudioBuffer<f32>,
+    interleaved: &[f32],
+    count: usize,
+    speakers: Option<&[Speaker]>,
+    rate: u32,
+) {
+    if count == 0 {
+        // A stream of ADTS frames whose channels its first
+        // program_config_element() gives, which is still to come.
+        *buffer = AudioBuffer::default();
+        return;
+    }
+    let (channels, planes) = channels(count, speakers);
+    let spec = AudioSpec::new(rate, channels);
+    let frames = interleaved.len() / count;
+    if *buffer.spec() != spec || buffer.capacity() < frames {
+        *buffer = AudioBuffer::new(spec, frames);
+    }
+    buffer.clear();
+    buffer.render_uninit(Some(frames));
+    for (channel, &plane) in planes.iter().enumerate() {
+        let Some(plane) = buffer.plane_mut(plane) else {
+            continue;
+        };
+        let samples = interleaved.iter().skip(channel).step_by(count);
+        for (sample, &value) in plane.iter_mut().zip(samples) {
+            *sample = value;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::codecs::registry::CodecRegistry;
+    use symphonia_core::common::Tier;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    use super::*;
+
+    /// The bytes of `digits`, binary digits with spaces between fields,
+    /// zero-padded to a byte.
+    fn bytes(digits: &str) -> Vec<u8> {
+        let bits: Vec<u8> = digits
+            .bytes()
+            .filter(|b| *b != b' ')
+            .map(|b| b - b'0')
+            .collect();
+        bits.chunks(8)
+            .map(|byte| (0..8).fold(0, |acc, i| (acc << 1) | byte.get(i).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// A silent long `individual_channel_stream()` of no bands.
+    const SILENT: &str = "01100100 0 00 0 000000 0 0 0 0";
+
+    /// A block of one silent single channel element.
+    fn mono_block() -> Vec<u8> {
+        bytes(&format!("000 0000 {SILENT} 111"))
+    }
+
+    /// A block of one silent channel pair element.
+    fn stereo_block() -> Vec<u8> {
+        bytes(&format!("001 0000 0 {SILENT} {SILENT} 111"))
+    }
+
+    /// An ADTS frame of MPEG-4 AAC LC at 48 kHz, of channel configuration
+    /// `channels`, without CRC, of `block`.
+    fn adts(channels: u8, block: &[u8]) -> Vec<u8> {
+        let length = 7 + block.len();
+        let header = format!(
+            "111111111111 0 00 1 01 0011 0 {channels:03b} 0 0 0 0 {length:013b} 11111111111 00"
+        );
+        [bytes(&header), block.to_vec()].concat()
+    }
+
+    fn packet(data: &[u8]) -> PacketRef<'_> {
+        PacketRef::new(0, Timestamp::new(0), Duration::new(1024), data)
+    }
+
+    /// The codec parameters of AAC, with `extra_data`.
+    fn params(extra_data: Option<Vec<u8>>) -> AudioCodecParameters {
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_AAC);
+        if let Some(extra_data) = extra_data {
+            params.with_extra_data(extra_data.into_boxed_slice());
+        }
+        params
+    }
+
+    /// An `AudioSpecificConfig` of AAC LC in mono at 48 kHz.
+    fn mono_config() -> Vec<u8> {
+        bytes("00010 0011 0001 000")
+    }
+
+    #[test]
+    fn a_registry_makes_it_for_aac() {
+        let mut codecs = CodecRegistry::new();
+        codecs.register_audio_decoder_at_tier::<AacDecoder>(Tier::Preferred);
+        let opts = AudioDecoderOptions::default();
+        let mut decoder = codecs
+            .make_audio_decoder(&params(Some(mono_config())), &opts)
+            .unwrap();
+        let buffer = decoder.decode_ref(&packet(&mono_block())).unwrap();
+        let spec = buffer.spec();
+        assert_eq!(spec.rate(), 48_000);
+        assert_eq!(
+            spec.channels(),
+            &Channels::Positioned(Position::FRONT_CENTER)
+        );
+        assert_eq!(buffer.frames(), 1024);
+        assert_eq!(
+            decoder.codec_params().channels,
+            Some(Channels::Positioned(Position::FRONT_CENTER))
+        );
+    }
+
+    #[test]
+    fn other_codecs_and_configurations_are_refused() {
+        let opts = AudioDecoderOptions::default();
+        let mut mp3 = params(None);
+        mp3.for_codec(symphonia_core::codecs::audio::well_known::CODEC_ID_MP3);
+        assert!(AacDecoder::try_new(&mp3, &opts).is_err());
+        // AAC Main.
+        let main = params(Some(bytes("00001 0011 0001 000")));
+        assert!(matches!(
+            AacDecoder::try_new(&main, &opts),
+            Err(SymphoniaError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn without_extra_data_packets_are_adts_frames() {
+        let opts = AudioDecoderOptions::default();
+        let mut decoder = AacDecoder::try_new(&params(None), &opts).unwrap();
+        let frame = adts(2, &stereo_block());
+        let buffer = decoder.decode_ref(&packet(&frame)).unwrap();
+        let stereo = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+        assert_eq!(buffer.spec().channels(), &Channels::Positioned(stereo));
+        assert_eq!(buffer.frames(), 1024);
+        // A raw block is not a frame.
+        assert!(decoder.decode_ref(&packet(&stereo_block())).is_err());
+    }
+
+    #[test]
+    fn an_error_empties_the_buffer_and_leaves_the_stream_as_it_was() {
+        let opts = AudioDecoderOptions::default();
+        let mut decoder = AacDecoder::try_new(&params(Some(mono_config())), &opts).unwrap();
+        decoder.decode_ref(&packet(&mono_block())).unwrap();
+        assert!(matches!(
+            decoder.decode_ref(&packet(&stereo_block())),
+            Err(SymphoniaError::DecodeError(_))
+        ));
+        assert_eq!(decoder.last_decoded().frames(), 0);
+        assert_eq!(
+            decoder.decode_ref(&packet(&mono_block())).unwrap().frames(),
+            1024
+        );
+    }
+
+    #[test]
+    fn gapless_decoding_trims_packets() {
+        let mut trimmed = packet(&[]);
+        let block = mono_block();
+        trimmed.data = &block;
+        trimmed.trim_start = Duration::new(100);
+        trimmed.trim_end = Duration::new(24);
+        let config = params(Some(mono_config()));
+        let mut gapless = AacDecoder::try_new(&config, &AudioDecoderOptions::default()).unwrap();
+        assert_eq!(gapless.decode_ref(&trimmed).unwrap().frames(), 900);
+        let opts = AudioDecoderOptions::default().gapless(false);
+        let mut whole = AacDecoder::try_new(&config, &opts).unwrap();
+        assert_eq!(whole.decode_ref(&trimmed).unwrap().frames(), 1024);
+        // A trim beyond the packet leaves nothing.
+        trimmed.trim_start = Duration::new(u64::MAX);
+        assert_eq!(gapless.decode_ref(&trimmed).unwrap().frames(), 0);
+    }
+
+    #[test]
+    fn channels_take_their_positions_planes() {
+        use Speaker::*;
+        // 5.1: center, left, right, left and right surround, LFE.
+        let speakers = [
+            FrontCenter,
+            FrontLeft,
+            FrontRight,
+            SurroundLeft,
+            SurroundRight,
+            LowFrequency,
+        ];
+        let interleaved: Vec<f32> = (0..2).flat_map(|_| (0..6).map(|c| c as f32)).collect();
+        let mut buffer = AudioBuffer::default();
+        render(&mut buffer, &interleaved, 6, Some(&speakers), 48_000);
+        let expected = [
+            (Position::FRONT_LEFT, 1.0),
+            (Position::FRONT_RIGHT, 2.0),
+            (Position::FRONT_CENTER, 0.0),
+            (Position::LFE1, 5.0),
+            (Position::REAR_LEFT, 3.0),
+            (Position::REAR_RIGHT, 4.0),
+        ];
+        let mask = expected
+            .iter()
+            .fold(Position::empty(), |mask, (p, _)| mask | *p);
+        assert_eq!(buffer.spec().channels(), &Channels::Positioned(mask));
+        for (plane, (_, value)) in expected.iter().enumerate() {
+            assert_eq!(buffer.plane(plane).unwrap(), [*value; 2], "{plane}");
+        }
+        // Without speakers, the channels stay in order.
+        render(&mut buffer, &interleaved, 6, None, 48_000);
+        assert_eq!(buffer.spec().channels(), &Channels::Discrete(6));
+        for plane in 0..6 {
+            assert_eq!(buffer.plane(plane).unwrap(), [plane as f32; 2]);
+        }
+    }
+
+    #[test]
+    fn surround_speakers_beside_rear_surround_ones_are_at_the_sides() {
+        use Speaker::*;
+        let back = [
+            FrontCenter,
+            FrontLeft,
+            FrontRight,
+            SurroundLeft,
+            SurroundRight,
+            RearSurroundLeft,
+            RearSurroundRight,
+            LowFrequency,
+        ];
+        let (channels, _) = channels(8, Some(&back));
+        let Channels::Positioned(mask) = channels else {
+            panic!("{channels:?}");
+        };
+        assert!(mask.contains(Position::SIDE_LEFT | Position::REAR_LEFT));
+        assert_eq!(mask.bits().count_ones(), 8);
+    }
+}

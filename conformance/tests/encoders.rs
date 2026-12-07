@@ -14,6 +14,12 @@ use std::process::Command;
 use aac_decoder::adts::{Frame, RawDataBlocks};
 use aac_decoder::internals::{Codebook, Element, MsMask, WindowSequence, adts_blocks};
 use aac_decoder::{Decoder, Speaker};
+use aac_decoder_symphonia::AacDecoder;
+use symphonia_core::audio::{Channels, GenericAudioBufferRef, Position};
+use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+use symphonia_core::packet::PacketRef;
+use symphonia_core::units::{Duration, Timestamp};
 
 const RATE: u32 = 44_100;
 
@@ -498,5 +504,86 @@ fn ffmpeg_and_faad_decode_noise_in_mpeg2_streams() {
     assert_eq!(decode(&mpeg2).0, decode(&aac).0);
     for ((name, reference), (_, samples)) in oracles(&aac).into_iter().zip(oracles(&mpeg2)) {
         assert!(samples == reference, "{name}");
+    }
+}
+
+/// The samples of `buffer`, interleaved.
+fn interleave(buffer: &GenericAudioBufferRef<'_>) -> Vec<f32> {
+    let mut samples = vec![0.0; buffer.frames() * buffer.num_planes()];
+    buffer.copy_to_slice_interleaved(&mut samples);
+    samples
+}
+
+/// HE-AAC of one channel, through the Symphonia adapter: as
+/// `raw_data_block()`s with an `AudioSpecificConfig` that leaves SBR to
+/// the stream, and as ADTS frames. Both give this decoder's samples, at
+/// twice the sampling frequency of the configuration from the first
+/// packet.
+#[test]
+fn the_symphonia_adapter_decodes_he_aac_as_the_decoder_does() {
+    let dir = TempDir::new("symphonia");
+    let wav = dir.0.join("signal.wav");
+    write_signal(&wav, 1);
+    let aac = dir.0.join("he.aac");
+    run(Command::new("fdkaac")
+        .args(["-S", "-f", "2", "-p", "5", "-b", "32", "-o"])
+        .arg(&aac)
+        .arg(&wav));
+    let (expected, _) = decode(&aac);
+    let data = std::fs::read(&aac).unwrap();
+    let mut frames = Vec::new();
+    let mut rest = data.as_slice();
+    while !rest.is_empty() {
+        let length = Frame::parse(rest).unwrap().header().frame_length();
+        frames.push(&rest[..length]);
+        rest = &rest[length..];
+    }
+    let header = *Frame::parse(frames[0]).unwrap().header();
+    let rates = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    let index = rates
+        .iter()
+        .position(|&r| r == header.sample_rate())
+        .unwrap();
+    // AAC LC, the sampling frequency index, the channel configuration, and
+    // a GASpecificConfig() of three zeros.
+    let config =
+        (2u16 << 11) | ((index as u16) << 7) | (u16::from(header.channel_configuration()) << 3);
+    let mut with_config = AudioCodecParameters::new();
+    with_config
+        .for_codec(CODEC_ID_AAC)
+        .with_extra_data(Box::new(config.to_be_bytes()));
+    let mut adts = AudioCodecParameters::new();
+    adts.for_codec(CODEC_ID_AAC);
+    for params in [with_config, adts] {
+        let mut decoder = AacDecoder::try_new(&params, &AudioDecoderOptions::default()).unwrap();
+        let mut samples = Vec::new();
+        for frame in &frames {
+            let data = match params.extra_data {
+                Some(_) => match Frame::parse(frame).unwrap().raw_data_blocks() {
+                    RawDataBlocks::Single { block, .. } => *block,
+                    blocks => panic!("{blocks:?}"),
+                },
+                None => frame,
+            };
+            let packet = PacketRef::new(0, Timestamp::new(0), Duration::new(2048), data);
+            let buffer = decoder.decode_ref(&packet).unwrap();
+            samples.extend(interleave(&buffer));
+            assert_eq!(buffer.spec().rate(), 2 * header.sample_rate());
+            let stereo = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+            assert_eq!(buffer.spec().channels(), &Channels::Positioned(stereo));
+        }
+        assert_eq!(
+            decoder.codec_params().sample_rate,
+            Some(2 * header.sample_rate())
+        );
+        assert_eq!(
+            samples,
+            expected,
+            "extra data: {}",
+            params.extra_data.is_some()
+        );
     }
 }

@@ -13,7 +13,8 @@
 //!   and `referencesWav`; `ffprobe` must be on the path.
 //! - `tests/encoders.rs` decodes streams of ffmpeg's encoder and `fdkaac`,
 //!   and compares the samples with those of ffmpeg's decoder and FAAD2's
-//!   (`faad`); all of them must be on the path.
+//!   (`faad`); all of them must be on the path. It also decodes a stream of
+//!   `fdkaac` through aac-decoder-symphonia.
 //!
 //! Run both with `cargo test --release -p aac-decoder-conformance`, or one
 //! with `--test conformance` or `--test encoders`. `EVIDENCE.md` gives the

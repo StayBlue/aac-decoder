@@ -10,3 +10,6 @@ publish = false
 [dependencies]
 # The decoder's building blocks, through its `internals` module.
 aac-decoder = { path = "..", features = ["unstable"] }
+# The Symphonia adapter, fed packets that the tests take from ADTS frames.
+aac-decoder-symphonia = { path = "../symphonia" }
+symphonia-core = "0.6"

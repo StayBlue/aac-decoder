@@ -1,0 +1,15 @@
+[package]
+name = "aac-decoder-symphonia"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Symphonia decoder of AAC-LC, HE-AAC and HE-AAC v2 audio to 32-bit float PCM"
+repository = "https://github.com/StayBlue/aac-decoder"
+readme = "README.md"
+keywords = ["aac", "symphonia", "audio", "decoder", "he-aac"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+
+[dependencies]
+aac-decoder = { path = "..", version = "0.0.1" }
+symphonia-core = "0.6"

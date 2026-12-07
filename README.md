@@ -29,6 +29,8 @@ while !rest.is_empty() {
 }
 ```
 
+For Symphonia, [aac-decoder-symphonia](https://github.com/StayBlue/aac-decoder/tree/main/symphonia) registers it as a decoder of AAC.
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
