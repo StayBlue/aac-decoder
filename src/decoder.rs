@@ -4,6 +4,7 @@
 //! The decoding of a stream's `raw_data_block()`s into PCM samples.
 
 use crate::adts::{Frame, Header};
+use crate::channel_configuration::Speaker;
 use crate::coupling::{self, Coupled};
 use crate::filterbank::Filterbank;
 use crate::layout::Layout;
@@ -128,6 +129,7 @@ struct AdtsStream {
 pub struct Samples<'a> {
     samples: &'a [f32],
     channels: usize,
+    speakers: Option<&'static [Speaker]>,
     sample_rate: u32,
 }
 
@@ -147,6 +149,16 @@ impl<'a> Samples<'a> {
     /// gives the left channel, then the right.
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// The speaker of each channel, in the order of the channels, where the
+    /// stream's channel configuration names them (Table 42, and Table 1.23
+    /// of ISO/IEC 14496-3): `None` where a `program_config_element()` or
+    /// the first `raw_data_block()` gives the channels. The two channels of
+    /// a single channel element with SBR are the left and right front
+    /// speakers.
+    pub fn speakers(&self) -> Option<&'a [Speaker]> {
+        self.speakers
     }
 
     /// The samples of each channel.
@@ -450,6 +462,19 @@ impl Decoder {
         }
     }
 
+    /// The speaker of each channel of the output, where the configuration
+    /// names them.
+    //
+    // Parametric stereo gives "the left and right channel" (ISO/IEC
+    // 14496-3, clause 8.6.5.7), and so does the mono signal in two channels
+    // in its place.
+    fn speakers(&self) -> Option<&'static [Speaker]> {
+        match self.parametric() {
+            true => Some(&[Speaker::FrontLeft, Speaker::FrontRight]),
+            false => self.layout.as_ref()?.speakers(),
+        }
+    }
+
     /// Whether the output is of the parametric stereo of a single channel
     /// element, or of its mono signal in two channels.
     fn parametric(&self) -> bool {
@@ -737,6 +762,7 @@ impl Decoder {
         Samples {
             samples: &self.output,
             channels: self.channels(),
+            speakers: self.speakers(),
             sample_rate: self.output_rate(),
         }
     }
@@ -884,6 +910,7 @@ mod tests {
         for elements in [[sce(0, &pair(1, -1))], [sce(0, SILENT)]] {
             let samples = decoder.decode(&block(&elements)).unwrap();
             assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES));
+            assert_eq!(samples.speakers(), Some(&[Speaker::FrontCenter][..]));
             assert_eq!(samples.sample_rate(), 48_000);
             output.extend_from_slice(samples.interleaved());
         }
@@ -1076,11 +1103,14 @@ mod tests {
                 true => assert_eq!((samples.channels(), samples.len()), (0, 0)),
                 false => assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES)),
             }
+            assert_eq!(samples.speakers(), None);
             let second = frame(mpeg4, 0, &with);
             let samples = decoder
                 .decode_adts(&Frame::parse(&second).unwrap())
                 .unwrap();
             assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES));
+            // A program does not name its speakers by a configuration.
+            assert_eq!(samples.speakers(), None);
         }
     }
 

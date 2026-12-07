@@ -6,7 +6,7 @@
 
 use crate::Error;
 use crate::ProgramConfig;
-use crate::channel_configuration::{self, Kind};
+use crate::channel_configuration::{self, Kind, Speaker};
 use crate::raw_data_block::{Element, RawDataBlock};
 
 /// The audio channel elements of each `raw_data_block()` of a stream, in
@@ -21,14 +21,24 @@ use crate::raw_data_block::{Element, RawDataBlock};
 // order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// Elements of these kinds, in the order received: those of a channel
-    /// configuration (clause 8.5.3.1), or of the implicit channel mapping
-    /// (clause 8.5.3.3).
+    /// The elements of a channel configuration that has a default mapping,
+    /// in the order received (clause 8.5.3.1).
+    Configuration(u8),
+    /// Elements of these kinds, in the order received: those of the
+    /// implicit channel mapping (clause 8.5.3.3).
     Order(Vec<Kind>),
     /// The elements of a `program_config_element()` by their kind and
     /// `element_instance_tag` (clause 8.5.3.2): front, side and back, then
     /// low frequency enhancement.
     Program(Vec<(Kind, u8)>),
+}
+
+/// The audio channel elements of a [`Layout`].
+enum Elements<'a> {
+    /// Of these kinds, in the order received.
+    Kinds(&'a [Kind]),
+    /// Of these kinds and `element_instance_tag`s.
+    Tagged(&'a [(Kind, u8)]),
 }
 
 /// The kind of `element`, if it gives channels of the output.
@@ -47,7 +57,29 @@ impl Layout {
     pub fn configuration(value: u32) -> Option<Self> {
         // Spec reading: Table 42 lists the elements "in order received", and
         // does not give their element_instance_tags; any tag is taken.
-        channel_configuration::elements(value).map(|elements| Self::Order(elements.to_vec()))
+        channel_configuration::elements(value)?;
+        Some(Self::Configuration(u8::try_from(value).ok()?))
+    }
+
+    /// The elements, by their kinds in the order received where the layout
+    /// gives no tags.
+    fn elements(&self) -> Elements<'_> {
+        match self {
+            Self::Configuration(value) => Elements::Kinds(
+                channel_configuration::elements(u32::from(*value)).unwrap_or_default(),
+            ),
+            Self::Order(kinds) => Elements::Kinds(kinds),
+            Self::Program(elements) => Elements::Tagged(elements),
+        }
+    }
+
+    /// The speaker of each channel, where a channel configuration names
+    /// them.
+    pub fn speakers(&self) -> Option<&'static [Speaker]> {
+        match self {
+            Self::Configuration(value) => channel_configuration::speakers(u32::from(*value)),
+            Self::Order(_) | Self::Program(_) => None,
+        }
     }
 
     /// The layout that `program_config` gives.
@@ -77,17 +109,17 @@ impl Layout {
 
     /// Whether it is of a single channel element alone.
     pub fn is_single(&self) -> bool {
-        match self {
-            Self::Order(kinds) => kinds[..] == [Kind::Single],
-            Self::Program(elements) => matches!(elements[..], [(Kind::Single, _)]),
+        match self.elements() {
+            Elements::Kinds(kinds) => kinds == [Kind::Single],
+            Elements::Tagged(elements) => matches!(elements, [(Kind::Single, _)]),
         }
     }
 
     /// The channels of the output.
     pub fn channels(&self) -> usize {
-        match self {
-            Self::Order(kinds) => kinds.iter().map(|k| k.channels()).sum(),
-            Self::Program(elements) => elements.iter().map(|(k, _)| k.channels()).sum(),
+        match self.elements() {
+            Elements::Kinds(kinds) => kinds.iter().map(|k| k.channels()).sum(),
+            Elements::Tagged(elements) => elements.iter().map(|(k, _)| k.channels()).sum(),
         }
     }
 
@@ -101,7 +133,7 @@ impl Layout {
         let mismatch =
             || Error::invalid("a raw_data_block() whose elements differ from the configuration's");
         let mut placed = 0;
-        let channels: Vec<Option<usize>> = match self {
+        let channels: Vec<Option<usize>> = match self.elements() {
             // Spec reading: "The number of front, side and back channels as
             // specified in the PCE must be present in that block and all
             // subsequent raw_data_block()'s" (clause 8.5.3.2), and the
@@ -111,7 +143,7 @@ impl Layout {
             // configuration's too, and for the low frequency enhancement
             // channels: each block holds the layout's elements, in the
             // layout's order where it gives no tags, and no others.
-            Self::Order(kinds) => {
+            Elements::Kinds(kinds) => {
                 let mut first = 0;
                 elements
                     .map(|element| {
@@ -127,7 +159,7 @@ impl Layout {
                     })
                     .collect::<Result<_, _>>()?
             }
-            Self::Program(listed) => elements
+            Elements::Tagged(listed) => elements
                 .map(|element| {
                     let Some(kind) = kind(element) else {
                         return Ok(None);
@@ -143,9 +175,9 @@ impl Layout {
         };
         // The block's tags are unique within each kind of element, so that
         // no listed element is placed twice.
-        let listed = match self {
-            Self::Order(kinds) => kinds.len(),
-            Self::Program(elements) => elements.len(),
+        let listed = match self.elements() {
+            Elements::Kinds(kinds) => kinds.len(),
+            Elements::Tagged(elements) => elements.len(),
         };
         if placed != listed {
             return Err(mismatch());

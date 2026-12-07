@@ -75,6 +75,7 @@ mod stereo;
 mod tns;
 
 pub use audio_specific_config::{AudioSpecificConfig, Ps, Sbr};
+pub use channel_configuration::Speaker;
 pub use decoder::{BLOCK_SAMPLES, Decoder, Samples};
 pub use error::{Error, Invalid, Unsupported};
 pub use program_config::{ChannelElement, ProgramConfig};

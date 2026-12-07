@@ -11,9 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use aac_decoder::Decoder;
 use aac_decoder::adts::{Frame, RawDataBlocks};
 use aac_decoder::internals::{Codebook, Element, MsMask, WindowSequence, adts_blocks};
+use aac_decoder::{Decoder, Speaker};
 
 const RATE: u32 = 44_100;
 
@@ -385,6 +385,17 @@ fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
             .arg(&aac)
             .arg(&wav));
         let (samples, _) = decode(&aac);
+        // A single channel element with SBR gives two channels, as a pair
+        // does.
+        let data = std::fs::read(&aac).unwrap();
+        let first = Frame::parse(&data).unwrap();
+        let mut decoder = Decoder::from_adts(first.header());
+        let speakers = decoder.decode_adts(&first).unwrap().speakers();
+        assert_eq!(
+            speakers,
+            Some(&[Speaker::FrontLeft, Speaker::FrontRight][..]),
+            "{name}"
+        );
         let ffmpeg = floats(&output(
             Command::new("ffmpeg")
                 .args(["-v", "error", "-i"])
