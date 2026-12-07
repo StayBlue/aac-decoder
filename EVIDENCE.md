@@ -8,6 +8,10 @@ evidence, references and test streams were taken with.
 - ffmpeg n9.1 and FAAD2 2.11.4, in chelys's conformance test
   `ffmpeg_and_faad_read_the_escaped_length_of_sbr_payloads`: the length of
   a `fill_element()` whose `count` is 15, in `src/raw_data_block/mod.rs`.
+- ffmpeg n9.1 and FAAD2 2.11.4, in
+  `the_first_block_decodes_as_ffmpeg_and_faad_decode_it` in
+  `tests/encoders.rs`: what the first window sequence overlaps, in
+  `src/filterbank/mod.rs`.
 
 ## Decoders as references
 

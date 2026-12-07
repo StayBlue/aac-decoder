@@ -47,7 +47,10 @@ impl Default for Filterbank {
         // Spec gap: clause 15.3.3 adds the first sequence's left half to
         // the right half of the sequence before, which it does not have.
         // It is taken as silent, as the output of a channel that started
-        // in silence would be.
+        // in silence would be. Settled by decoding with ffmpeg and FAAD2
+        // (black box): both give the first block of a stream whose first
+        // window sequence is loud as an overlap with silence; the test is
+        // `the_first_block_decodes_as_ffmpeg_and_faad_decode_it`.
         Self {
             overlap: [0.0; COEFFICIENTS],
             previous_shape: None,

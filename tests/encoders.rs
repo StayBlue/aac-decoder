@@ -286,3 +286,62 @@ fn mono_streams_decode_as_ffmpeg_and_faad_decode_them() {
         }
     }
 }
+
+/// The bytes of `digits`, binary digits with spaces between them as they
+/// read best, padded with zeros to a whole byte.
+fn bytes(digits: &str) -> Vec<u8> {
+    let bits: Vec<u8> = digits
+        .bytes()
+        .filter(|b| *b != b' ')
+        .map(|b| b - b'0')
+        .collect();
+    (bits.chunks(8))
+        .map(|byte| (0..8).fold(0, |a, i| a << 1 | byte.get(i).copied().unwrap_or(0)))
+        .collect()
+}
+
+/// An ADTS frame of MPEG-4 AAC LC in mono at 48 kHz, without CRCs, of a
+/// block of one `single_channel_element()` of the
+/// `individual_channel_stream()` `ics`.
+fn adts_frame(ics: &str) -> Vec<u8> {
+    let block = bytes(&format!("000 0000 {ics} 111"));
+    let header = format!(
+        "111111111111 0 00 1 01 0011 0 001 0 0 0 0 {:013b} 11111111111 00",
+        7 + block.len()
+    );
+    [bytes(&header), block].concat()
+}
+
+/// The first block's samples, which overlap no window sequence before
+/// them, decode as ffmpeg's decoder and FAAD2's decode them: of a stream
+/// whose first window sequence is loud, and whose second is silent.
+#[test]
+#[ignore = "needs ffmpeg and faad"]
+fn the_first_block_decodes_as_ffmpeg_and_faad_decode_it() {
+    let dir = TempDir::new("first");
+    let aac = dir.0.join("first.aac");
+    // Global gain 180, a long sine window of one band of codebook 6 and
+    // scalefactor 180, whose lines are 4, 4, 4, -4; then a silent one.
+    let loud = "10110100 0 00 0 000001 0 0110 00001 0 0 0 0 11111111100 11111111111";
+    let silent = "01100100 0 00 0 000000 0 0 0 0";
+    std::fs::write(&aac, [adts_frame(loud), adts_frame(silent)].concat()).unwrap();
+    let (samples, _) = decode(&aac);
+    assert_eq!(samples.len(), 2048);
+    assert!(samples[..1024].iter().any(|x| x.abs() > 0.1));
+    let ffmpeg = floats(&output(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&aac)
+            .args(["-f", "f32le", "-"]),
+    ));
+    let faad = floats(&output(
+        Command::new("faad")
+            .args(["-q", "-w", "-f", "2", "-b", "4"])
+            .arg(&aac),
+    ));
+    for (name, reference) in [("ffmpeg", ffmpeg), ("FAAD2", faad)] {
+        if let Err(why) = agrees(&samples, &reference) {
+            panic!("against {name}: {why}");
+        }
+    }
+}
