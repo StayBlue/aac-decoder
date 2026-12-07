@@ -18,8 +18,8 @@
 //!
 //! [`CodecRegistry`]: symphonia_core::codecs::registry::CodecRegistry
 
-use aac_decoder::adts::Frame;
-use aac_decoder::{AudioSpecificConfig, Decoder, Error, Speaker, Unsupported};
+use aac_decoder::adts::{Frame, Header};
+use aac_decoder::{AudioSpecificConfig, Decoder, Error, Ps, Sbr, Speaker, Unsupported};
 use symphonia_core::audio::sample::SampleFormat;
 use symphonia_core::audio::{
     Audio, AudioBuffer, AudioMut, AudioSpec, Channels, GenericAudioBufferRef, Position,
@@ -32,7 +32,7 @@ use symphonia_core::codecs::audio::{
     AudioCodecParameters, AudioDecoder, AudioDecoderOptions, FinalizeResult,
 };
 use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
-use symphonia_core::codecs::{CodecInfo, CodecProfileInfo};
+use symphonia_core::codecs::{CodecInfo, CodecProfile, CodecProfileInfo};
 use symphonia_core::errors::{Error as SymphoniaError, Result};
 use symphonia_core::packet::PacketRef;
 
@@ -81,6 +81,15 @@ const CODEC_INFO: CodecInfo = CodecInfo {
 /// the channels of its samples. A stream of ADTS frames may change both
 /// where a header describes another stream.
 ///
+/// The profile of the codec parameters is at least that which the
+/// `AudioSpecificConfig` says, where the track gives one: High Efficiency
+/// where it says that the stream carries SBR, High Efficiency v2 where it
+/// says that it carries PS too, and Low Complexity otherwise. It rises to
+/// High Efficiency with the first packet decoded with SBR, and to High
+/// Efficiency v2 with the first whose two channels parametric stereo
+/// gave. It falls back to that of the track only on a reset, or where an
+/// ADTS header describes another stream.
+///
 /// With gapless decoding, the default, a packet's `trim_start` and
 /// `trim_end`, taken as numbers of samples of each channel of its output,
 /// are removed from the start and the end of that output.
@@ -89,6 +98,9 @@ const CODEC_INFO: CodecInfo = CodecInfo {
 /// had been left out of the stream.
 pub struct AacDecoder {
     params: AudioCodecParameters,
+    /// The profile of the track and its `AudioSpecificConfig`, before any
+    /// packet is decoded.
+    profile: Option<CodecProfile>,
     gapless: bool,
     stream: Stream,
     buffer: AudioBuffer<f32>,
@@ -99,8 +111,47 @@ enum Stream {
     /// As `raw_data_block()`s, which the `AudioSpecificConfig` that made
     /// `initial` describes.
     Config { initial: Decoder, decoder: Decoder },
-    /// As ADTS frames, whose first header makes the decoder.
-    Adts(Option<Decoder>),
+    /// As ADTS frames, whose first header makes the decoder; with the
+    /// stream that the last frame's header describes.
+    Adts(Option<(AdtsStream, Decoder)>),
+}
+
+/// The fields of an ADTS header that describe the stream: its MPEG
+/// version, sampling frequency and channel configuration.
+type AdtsStream = (bool, u32, u8);
+
+fn adts_stream(header: &Header) -> AdtsStream {
+    (
+        header.mpeg4(),
+        header.sample_rate(),
+        header.channel_configuration(),
+    )
+}
+
+/// The profiles of the decoder, each with the tools of those before it.
+const PROFILES: [CodecProfile; 3] = [
+    CODEC_PROFILE_AAC_LC,
+    CODEC_PROFILE_AAC_HE,
+    CODEC_PROFILE_AAC_HE_V2,
+];
+
+/// The profile of a stream with SBR where `sbr`, and with parametric
+/// stereo where `ps`.
+fn profile(sbr: bool, ps: bool) -> CodecProfile {
+    match (sbr, ps) {
+        (_, true) => CODEC_PROFILE_AAC_HE_V2,
+        (true, false) => CODEC_PROFILE_AAC_HE,
+        (false, false) => CODEC_PROFILE_AAC_LC,
+    }
+}
+
+/// Raises `profile` to `to`, where it is below it, or is none of
+/// [`PROFILES`].
+fn raise(profile: &mut Option<CodecProfile>, to: CodecProfile) {
+    let rank = |p: Option<CodecProfile>| p.and_then(|p| PROFILES.iter().position(|&q| q == p));
+    if rank(*profile) < rank(Some(to)) {
+        *profile = Some(to);
+    }
 }
 
 impl AacDecoder {
@@ -112,9 +163,15 @@ impl AacDecoder {
         if params.codec != CODEC_ID_AAC {
             return Err(SymphoniaError::Unsupported("aac: the codec is not AAC"));
         }
+        let mut params = params.clone();
         let stream = match &params.extra_data {
             Some(extra_data) => {
                 let config = AudioSpecificConfig::parse(extra_data).map_err(error)?;
+                let sbr = matches!(config.sbr(), Sbr::Present { .. });
+                raise(
+                    &mut params.profile,
+                    profile(sbr, sbr && config.ps() == Ps::Present),
+                );
                 let initial = Decoder::new(&config);
                 Stream::Config {
                     decoder: initial.clone(),
@@ -123,9 +180,9 @@ impl AacDecoder {
             }
             None => Stream::Adts(None),
         };
-        let mut params = params.clone();
         params.sample_format = Some(SampleFormat::F32);
         Ok(Self {
+            profile: params.profile,
             params,
             gapless: opts.gapless,
             stream,
@@ -136,12 +193,17 @@ impl AacDecoder {
     /// Decodes `data`: a `raw_data_block()`, or an ADTS frame where the
     /// track gives no `AudioSpecificConfig`.
     fn decode_data(&mut self, data: &[u8]) -> std::result::Result<(), Error> {
-        let samples = match &mut self.stream {
-            Stream::Config { decoder, .. } => decoder.decode(data)?,
-            Stream::Adts(decoder) => {
+        let (samples, restarted) = match &mut self.stream {
+            Stream::Config { decoder, .. } => (decoder.decode(data)?, false),
+            Stream::Adts(adts) => {
                 let frame = Frame::parse(data)?;
-                let decoder = decoder.get_or_insert_with(|| Decoder::from_adts(frame.header()));
-                decoder.decode_adts(&frame)?
+                let stream = adts_stream(frame.header());
+                let (last, decoder) =
+                    adts.get_or_insert_with(|| (stream, Decoder::from_adts(frame.header())));
+                let samples = decoder.decode_adts(&frame)?;
+                let restarted = *last != stream;
+                *last = stream;
+                (samples, restarted)
             }
         };
         render(
@@ -152,8 +214,15 @@ impl AacDecoder {
             samples.sample_rate(),
         );
         self.params.sample_rate = Some(samples.sample_rate());
+        if restarted {
+            self.params.profile = self.profile;
+        }
         if samples.channels() > 0 {
             self.params.channels = Some(self.buffer.spec().channels().clone());
+            raise(
+                &mut self.params.profile,
+                profile(samples.sbr(), samples.ps()),
+            );
         }
         Ok(())
     }
@@ -163,8 +232,9 @@ impl AudioDecoder for AacDecoder {
     fn reset(&mut self) {
         match &mut self.stream {
             Stream::Config { initial, decoder } => *decoder = initial.clone(),
-            Stream::Adts(decoder) => *decoder = None,
+            Stream::Adts(adts) => *adts = None,
         }
+        self.params.profile = self.profile;
         self.buffer.clear();
     }
 
@@ -370,6 +440,12 @@ mod tests {
         bytes(&format!("001 0000 0 {SILENT} {SILENT} 111"))
     }
 
+    /// A block of one silent single channel element, with an SBR payload
+    /// that carries no header.
+    fn sbr_block() -> Vec<u8> {
+        bytes(&format!("000 0000 {SILENT} 110 0001 1101 0000 111"))
+    }
+
     /// An ADTS frame of MPEG-4 AAC LC at 48 kHz, of channel configuration
     /// `channels`, without CRC, of `block`.
     fn adts(channels: u8, block: &[u8]) -> Vec<u8> {
@@ -462,6 +538,50 @@ mod tests {
             decoder.decode_ref(&packet(&mono_block())).unwrap().frames(),
             1024
         );
+    }
+
+    #[test]
+    fn the_profile_rises_with_the_tools_decoded() {
+        let opts = AudioDecoderOptions::default();
+        let profile = |decoder: &AacDecoder| decoder.codec_params().profile;
+        // That of the configuration, of AAC LC, SBR, or PS.
+        for (config, expected) in [
+            (mono_config(), CODEC_PROFILE_AAC_LC),
+            (
+                bytes("00101 0110 0001 0011 00010 000"),
+                CODEC_PROFILE_AAC_HE,
+            ),
+            (
+                bytes("11101 0110 0001 0011 00010 000"),
+                CODEC_PROFILE_AAC_HE_V2,
+            ),
+        ] {
+            let decoder = AacDecoder::try_new(&params(Some(config)), &opts).unwrap();
+            assert_eq!(profile(&decoder), Some(expected));
+        }
+        // Never below the track's.
+        let mut track = params(Some(mono_config()));
+        track.with_profile(CODEC_PROFILE_AAC_HE);
+        let mut decoder = AacDecoder::try_new(&track, &opts).unwrap();
+        decoder.decode_ref(&packet(&mono_block())).unwrap();
+        assert_eq!(profile(&decoder), Some(CODEC_PROFILE_AAC_HE));
+        // SBR in the first ADTS frame, and then a header of another stream,
+        // without it.
+        let mut decoder = AacDecoder::try_new(&params(None), &opts).unwrap();
+        assert_eq!(profile(&decoder), None);
+        let buffer = decoder.decode_ref(&packet(&adts(1, &sbr_block()))).unwrap();
+        assert_eq!(buffer.spec().rate(), 96_000);
+        assert_eq!(profile(&decoder), Some(CODEC_PROFILE_AAC_HE));
+        decoder
+            .decode_ref(&packet(&adts(1, &mono_block())))
+            .unwrap();
+        assert_eq!(profile(&decoder), Some(CODEC_PROFILE_AAC_HE));
+        decoder
+            .decode_ref(&packet(&adts(2, &stereo_block())))
+            .unwrap();
+        assert_eq!(profile(&decoder), Some(CODEC_PROFILE_AAC_LC));
+        decoder.reset();
+        assert_eq!(profile(&decoder), None);
     }
 
     #[test]

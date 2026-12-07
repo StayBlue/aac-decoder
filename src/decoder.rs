@@ -100,6 +100,9 @@ pub struct Decoder {
     sbr_couplings: Vec<(u8, sbr::Element)>,
     /// The samples of the last block or frame, interleaved.
     output: Vec<f32>,
+    /// Whether parametric stereo gave the two channels of the last block,
+    /// or of any block of the last frame.
+    parametric_stereo: bool,
 }
 
 /// Whether a stream carries SBR.
@@ -131,6 +134,8 @@ pub struct Samples<'a> {
     channels: usize,
     speakers: Option<&'static [Speaker]>,
     sample_rate: u32,
+    sbr: bool,
+    ps: bool,
 }
 
 impl<'a> Samples<'a> {
@@ -173,6 +178,24 @@ impl<'a> Samples<'a> {
     /// The sampling frequency, in Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Whether spectral band replication (SBR) gave the samples: at twice
+    /// the sampling frequency of the stream's AAC LC, or at that frequency
+    /// where SBR is downsampled. Once a stream's first `raw_data_block()`
+    /// is decoded, it is the same for each of its blocks, also those that
+    /// carry no SBR data, which SBR only upsamples.
+    pub fn sbr(&self) -> bool {
+        self.sbr
+    }
+
+    /// Whether parametric stereo (PS) gave the two channels of a single
+    /// channel element with SBR, in the block or in any block of the ADTS
+    /// frame, rather than its mono signal in both. It does in each block
+    /// that carries PS data, from the first that the decoding of PS can
+    /// start from.
+    pub fn ps(&self) -> bool {
+        self.ps
     }
 }
 
@@ -262,6 +285,7 @@ impl Decoder {
             sbr_elements: vec![None; channels],
             sbr_couplings: Vec::new(),
             output: Vec::new(),
+            parametric_stereo: false,
         }
     }
 
@@ -352,6 +376,7 @@ impl Decoder {
         }
         let Some(layout) = layout else {
             self.output.clear();
+            self.parametric_stereo = false;
             return Ok(self.samples());
         };
         let channels = layout.channels();
@@ -407,11 +432,14 @@ impl Decoder {
         output.resize(placed.len() * channels * block_samples, 0.0);
         let outputs = output.chunks_exact_mut(channels * block_samples);
         let mut result = Ok(true);
+        let mut parametric_stereo = false;
         for ((block, placement), output) in placed.into_iter().zip(outputs) {
             result = self.decode_block(block, placement, output, channels);
             if !matches!(result, Ok(true)) {
                 break;
             }
+            parametric_stereo |=
+                (self.sbr_elements.iter().flatten()).any(sbr::Element::parametric_stereo);
         }
         let filterbanks = self
             .filterbanks
@@ -423,7 +451,10 @@ impl Decoder {
             && sbr.into_iter().all(|e| e.within(LIMIT));
         self.output = output;
         let error = match result {
-            Ok(true) if within => return Ok(self.samples()),
+            Ok(true) if within => {
+                self.parametric_stereo = parametric_stereo;
+                return Ok(self.samples());
+            }
             Ok(_) => Error::invalid("a raw_data_block() whose samples are out of range"),
             Err(error) => error,
         };
@@ -764,6 +795,8 @@ impl Decoder {
             channels: self.channels(),
             speakers: self.speakers(),
             sample_rate: self.output_rate(),
+            sbr: matches!(self.sbr, SbrMode::On { .. }),
+            ps: self.parametric_stereo,
         }
     }
 }
@@ -912,6 +945,7 @@ mod tests {
             assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES));
             assert_eq!(samples.speakers(), Some(&[Speaker::FrontCenter][..]));
             assert_eq!(samples.sample_rate(), 48_000);
+            assert_eq!((samples.sbr(), samples.ps()), (false, false));
             output.extend_from_slice(samples.interleaved());
         }
         // 1 and -1, inverse quantized and scaled by a gain of 2^20.
@@ -921,6 +955,32 @@ mod tests {
             assert!((f64::from(x) - y).abs() < 1e-8, "{n}: {x} against {y}");
         }
         assert!(expected.iter().any(|y| y.abs() > 0.01));
+    }
+
+    /// SBR at 48 kHz of a single channel element of AAC LC at 24 kHz, as
+    /// the `audioObjectType` `object_type` signals it: of SBR, or of PS.
+    fn sbr_mono(object_type: &str) -> AudioSpecificConfig {
+        AudioSpecificConfig::parse(&bytes(&format!("{object_type} 0110 0001 0011 00010 000")))
+            .unwrap()
+    }
+
+    #[test]
+    fn sbr_without_its_data_upsamples_the_mono_signal_into_two_channels() {
+        // Of PS too, where the configuration says that the stream carries
+        // it: no block does here.
+        for object_type in ["00101", "11101"] {
+            let mut decoder = Decoder::new(&sbr_mono(object_type));
+            for _ in 0..2 {
+                let samples = decoder.decode(&block(&[sce(0, SILENT)])).unwrap();
+                assert_eq!((samples.channels(), samples.len()), (2, 2 * BLOCK_SAMPLES));
+                assert_eq!(samples.sample_rate(), 48_000);
+                assert_eq!(
+                    (samples.sbr(), samples.ps()),
+                    (true, false),
+                    "{object_type}"
+                );
+            }
+        }
     }
 
     #[test]

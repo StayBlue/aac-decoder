@@ -77,6 +77,12 @@ impl Stereo {
         self.reader.read(r)
     }
 
+    /// Whether the last frame was decoded with parameters, rather than as
+    /// the mono signal.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
     /// Whether what it keeps for the next frame is within `limit` of zero.
     pub fn within(&self, limit: f64) -> bool {
         let complex = |x: &Complex| x.re.abs() <= limit && x.im.abs() <= limit;

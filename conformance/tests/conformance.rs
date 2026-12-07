@@ -749,6 +749,7 @@ fn al_sequences_decode_to_their_reference_waveforms() {
                 .decode(packet)
                 .unwrap_or_else(|e| panic!("{name}, packet {i}: {e}"));
             channels = samples.channels();
+            assert!(!samples.sbr() && !samples.ps(), "{name}, packet {i}");
             output.extend_from_slice(samples.interleaved());
         }
         let reference = reference(&annex, &name, &config);
@@ -822,25 +823,42 @@ fn al_sequences_decode_to_their_reference_waveforms() {
     assert_eq!(passed.len(), 180);
 }
 
+/// The samples of an MP4 sequence, interleaved, their channels and their
+/// sampling frequency, and the packets that SBR, and parametric stereo,
+/// gave the samples of.
+struct Decoded {
+    output: Vec<f32>,
+    channels: usize,
+    sample_rate: u32,
+    packets: usize,
+    sbr: usize,
+    ps: usize,
+}
+
 /// Decodes the packets of the MP4 sequence `stream` of `name`, of
-/// `config`: its samples, interleaved, their channels and their sampling
-/// frequency.
-fn decode_stream(
-    stream: &Stream,
-    config: &AudioSpecificConfig,
-    name: &str,
-) -> (Vec<f32>, usize, u32) {
+/// `config`.
+fn decode_stream(stream: &Stream, config: &AudioSpecificConfig, name: &str) -> Decoded {
     let mut decoder = Decoder::new(config);
-    let mut output = Vec::new();
-    let (mut channels, mut sample_rate) = (0, 0);
-    for (i, packet) in packets(stream).iter().enumerate() {
+    let packets = packets(stream);
+    let mut decoded = Decoded {
+        output: Vec::new(),
+        channels: 0,
+        sample_rate: 0,
+        packets: packets.len(),
+        sbr: 0,
+        ps: 0,
+    };
+    for (i, packet) in packets.iter().enumerate() {
         let samples = decoder
             .decode(packet)
             .unwrap_or_else(|e| panic!("{name}, packet {i}: {e}"));
-        (channels, sample_rate) = (samples.channels(), samples.sample_rate());
-        output.extend_from_slice(samples.interleaved());
+        decoded.channels = samples.channels();
+        decoded.sample_rate = samples.sample_rate();
+        decoded.sbr += usize::from(samples.sbr());
+        decoded.ps += usize::from(samples.ps());
+        decoded.output.extend_from_slice(samples.interleaved());
     }
-    (output, channels, sample_rate)
+    decoded
 }
 
 /// The largest difference of `output` from `reference`, and the RMS of the
@@ -905,7 +923,14 @@ fn sbr_sequences_decode_to_their_reference_waveforms() {
         let name = stem(&stream.file).to_owned();
         let config =
             AudioSpecificConfig::parse(&stream.extradata).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let (mut output, mut channels, sample_rate) = decode_stream(stream, &config, &name);
+        let decoded = decode_stream(stream, &config, &name);
+        assert_eq!(
+            (decoded.sbr, decoded.ps),
+            (decoded.packets, 0),
+            "{name}: packets of SBR and of PS"
+        );
+        let (mut output, mut channels, sample_rate) =
+            (decoded.output, decoded.channels, decoded.sample_rate);
         if channels == 2 && config.channels() == 1 {
             // The decoder gives a single channel element with SBR as two
             // channels, the mono signal in both where it carries no
@@ -1005,7 +1030,11 @@ fn ps_sequences_decode_to_their_reference_waveforms() {
         let name = stem(&stream.file).to_owned();
         let config =
             AudioSpecificConfig::parse(&stream.extradata).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let (output, channels, sample_rate) = decode_stream(stream, &config, &name);
+        let decoded = decode_stream(stream, &config, &name);
+        assert_eq!(decoded.sbr, decoded.packets, "{name}: packets of SBR");
+        assert!(decoded.ps > 0, "{name}: no packet of PS");
+        let (output, channels, sample_rate) =
+            (decoded.output, decoded.channels, decoded.sample_rate);
         let number: u32 = name["al_sbr_ps_".len()..][..2].parse().unwrap();
         let reference = reference_in(
             &annex.join("referencesWav/add-opt"),

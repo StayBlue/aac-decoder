@@ -17,6 +17,7 @@ use aac_decoder::{Decoder, Speaker};
 use aac_decoder_symphonia::AacDecoder;
 use symphonia_core::audio::{Channels, GenericAudioBufferRef, Position};
 use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia_core::codecs::audio::well_known::profiles::CODEC_PROFILE_AAC_HE;
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia_core::packet::PacketRef;
 use symphonia_core::units::{Duration, Timestamp};
@@ -374,7 +375,8 @@ fn the_first_block_decodes_as_ffmpeg_and_faad_decode_it() {
 /// the samples that ffmpeg's decoder gives, from the first, within the 16
 /// bits that ISO/IEC 14496-26 asks of conformance: the single channel
 /// element as two channels, of its mono signal where it carries no
-/// parametric stereo.
+/// parametric stereo. Every frame is of SBR, and those of HE-AAC v2 of
+/// parametric stereo, after the first.
 #[test]
 fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
     // FAAD2 is not a reference here: it gives other samples than this
@@ -402,6 +404,15 @@ fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
             Some(&[Speaker::FrontLeft, Speaker::FrontRight][..]),
             "{name}"
         );
+        let (mut rest, mut frames) = (&data[first.header().frame_length()..], 1);
+        while !rest.is_empty() {
+            let frame = Frame::parse(rest).unwrap();
+            let samples = decoder.decode_adts(&frame).unwrap();
+            assert!(samples.sbr(), "{name}, frame {frames}");
+            assert_eq!(samples.ps(), profile == "29", "{name}, frame {frames}");
+            rest = &rest[frame.header().frame_length()..];
+            frames += 1;
+        }
         let ffmpeg = floats(&output(
             Command::new("ffmpeg")
                 .args(["-v", "error", "-i"])
@@ -518,7 +529,7 @@ fn interleave(buffer: &GenericAudioBufferRef<'_>) -> Vec<f32> {
 /// `raw_data_block()`s with an `AudioSpecificConfig` that leaves SBR to
 /// the stream, and as ADTS frames. Both give this decoder's samples, at
 /// twice the sampling frequency of the configuration from the first
-/// packet.
+/// packet, and of the High Efficiency profile.
 #[test]
 fn the_symphonia_adapter_decodes_he_aac_as_the_decoder_does() {
     let dir = TempDir::new("symphonia");
@@ -579,6 +590,8 @@ fn the_symphonia_adapter_decodes_he_aac_as_the_decoder_does() {
             decoder.codec_params().sample_rate,
             Some(2 * header.sample_rate())
         );
+        // Of SBR, without parametric stereo.
+        assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_HE));
         assert_eq!(
             samples,
             expected,

@@ -105,6 +105,12 @@ impl Element {
         self.channels.len() + usize::from(self.stereo.is_some())
     }
 
+    /// Whether parametric stereo gave the two channels of the last frame,
+    /// rather than the mono signal in both.
+    pub fn parametric_stereo(&self) -> bool {
+        self.stereo.as_ref().is_some_and(|stereo| stereo.active())
+    }
+
     /// Whether what the element keeps for the next frame is within
     /// `limit` of zero.
     pub fn within(&self, limit: f64) -> bool {
