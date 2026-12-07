@@ -35,6 +35,7 @@ use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioC
 use symphonia_core::codecs::{CodecInfo, CodecProfile, CodecProfileInfo};
 use symphonia_core::errors::{Error as SymphoniaError, Result};
 use symphonia_core::packet::PacketRef;
+use symphonia_core::units::Duration;
 
 const CODEC_INFO: CodecInfo = CodecInfo {
     short_name: "aac",
@@ -97,13 +98,17 @@ const CODEC_INFO: CodecInfo = CodecInfo {
 /// ADTS header describes another stream.
 ///
 /// With gapless decoding, the default, a packet's `trim_start` and
-/// `trim_end`, taken as numbers of samples of each channel of its output,
-/// are removed from the start and the end of that output.
+/// `trim_end` are removed from the start and the end of its output. They
+/// count samples of each channel at the sampling frequency of the track's
+/// codec parameters, and are scaled to that of the output, rounded to the
+/// nearest sample, where SBR doubles it.
 ///
 /// After an error, the next packet decodes as if the packet that gave it
 /// had been left out of the stream.
 pub struct AacDecoder {
     params: AudioCodecParameters,
+    /// The sampling frequency of the track, before any packet is decoded.
+    track_rate: Option<u32>,
     /// The profile of the track and its `AudioSpecificConfig`, before any
     /// packet is decoded.
     profile: Option<CodecProfile>,
@@ -211,6 +216,7 @@ impl AacDecoder {
             return Err(SymphoniaError::Unsupported("aac: the codec is not AAC"));
         }
         let mut params = params.clone();
+        let track_rate = params.sample_rate;
         let stream = match &params.extra_data {
             Some(extra_data) => {
                 let config = AudioSpecificConfig::parse(extra_data).map_err(error)?;
@@ -241,6 +247,7 @@ impl AacDecoder {
         Ok(Self {
             profile: params.profile,
             params,
+            track_rate,
             gapless: opts.gapless,
             stream,
             buffer: AudioBuffer::default(),
@@ -287,6 +294,25 @@ impl AacDecoder {
             },
         }
         Ok(())
+    }
+
+    /// The samples of output in `trim`, a number of samples of each channel
+    /// at the track's sampling frequency.
+    //
+    // symphonia-core gives a packet's trims in the track's time base, as
+    // its duration: `Packet::block_dur` is their sum. Its readers of ADTS
+    // and MP4 were seen to time HE-AAC at the sampling frequency of its AAC
+    // LC, which SBR doubles. The codec parameters do not give the time
+    // base, which is taken to tick at the track's sampling frequency.
+    fn output_samples(&self, trim: Duration) -> u128 {
+        let trim = u128::from(trim.get());
+        match (self.track_rate, self.params.sample_rate) {
+            (Some(track), Some(output)) if track != 0 && track != output => {
+                let (track, output) = (u128::from(track), u128::from(output));
+                (trim * output + track / 2) / track
+            }
+            _ => trim,
+        }
     }
 }
 
@@ -345,8 +371,9 @@ impl AudioDecoder for AacDecoder {
         }
         if self.gapless {
             let frames = self.buffer.frames();
-            let start = usize::try_from(packet.trim_start.get()).map_or(frames, |s| s.min(frames));
-            let end = usize::try_from(packet.trim_end.get()).map_or(frames, |e| e.min(frames));
+            let trim =
+                |trim| usize::try_from(self.output_samples(trim)).map_or(frames, |n| n.min(frames));
+            let (start, end) = (trim(packet.trim_start), trim(packet.trim_end));
             self.buffer.trim(start, end.min(frames - start));
         }
         Ok(GenericAudioBufferRef::from(&self.buffer))
@@ -787,6 +814,48 @@ mod tests {
         // A trim beyond the packet leaves nothing.
         trimmed.trim_start = Duration::new(u64::MAX);
         assert_eq!(gapless.decode_ref(&trimmed).unwrap().frames(), 0);
+    }
+
+    #[test]
+    fn gapless_trims_are_scaled_to_the_output_rate() {
+        let opts = AudioDecoderOptions::default();
+        let block = sbr_block();
+        let mut trimmed = packet(&block);
+        trimmed.trim_start = Duration::new(100);
+        trimmed.trim_end = Duration::new(25);
+        // SBR at 48 kHz over AAC LC at 24 kHz, whose rate the track gives,
+        // or that of the output, or none.
+        let config = bytes("00101 0110 0001 0011 00010 000");
+        for (rate, expected) in [
+            (Some(24_000), 2048 - 250),
+            (Some(48_000), 2048 - 125),
+            (None, 2048 - 125),
+        ] {
+            let mut params = params(Some(config.clone()));
+            if let Some(rate) = rate {
+                params.with_sample_rate(rate);
+            }
+            let mut decoder = AacDecoder::try_new(&params, &opts).unwrap();
+            let buffer = decoder.decode_ref(&trimmed).unwrap();
+            assert_eq!(buffer.spec().rate(), 48_000);
+            assert_eq!(buffer.frames(), expected, "{rate:?}");
+        }
+        // Rounded to the nearest sample: at 36 kHz, 100 and 25 are 133 1/3
+        // and 33 1/3 at 48 kHz.
+        let mut params = params(Some(config.clone()));
+        params.with_sample_rate(36_000);
+        let mut decoder = AacDecoder::try_new(&params, &opts).unwrap();
+        assert_eq!(
+            decoder.decode_ref(&trimmed).unwrap().frames(),
+            2048 - 133 - 33
+        );
+        // Without extra data, where SBR is found in the first block.
+        let mut decoder = AacDecoder::try_new(&bare(48_000, None), &opts).unwrap();
+        assert_eq!(decoder.decode_ref(&trimmed).unwrap().frames(), 2048 - 250);
+        // A trim beyond the packet, however scaled, leaves nothing.
+        trimmed.trim_start = Duration::new(u64::MAX);
+        let mut decoder = AacDecoder::try_new(&bare(48_000, None), &opts).unwrap();
+        assert_eq!(decoder.decode_ref(&trimmed).unwrap().frames(), 0);
     }
 
     #[test]

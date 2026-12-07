@@ -8,6 +8,8 @@
 - Packets of tracks without extra data, as readers of ADTS give them, are
   decoded as `raw_data_block()`s at the track's sampling frequency and
   channels, and as ADTS frames where they start with an ADTS header.
+- Gapless trims are counted at the track's sampling frequency, and scaled to
+  the output's where SBR doubles it.
 
 ## 0.0.1
 
