@@ -6,6 +6,7 @@
 
 use crate::Error;
 use crate::bitstream::BitReader;
+use crate::crc::crc8;
 
 /// A `program_config_element()`: the audio channel elements of a program,
 /// in the groups that place their speakers.
@@ -16,6 +17,18 @@ pub struct ProgramConfig {
     back: Vec<ChannelElement>,
     lfe: Vec<u8>,
     comment: Vec<u8>,
+    /// The `*_element_height_info` of each front, side and back element, in
+    /// that order, where a `height_extension_element()` gives them.
+    heights: Option<Vec<u8>>,
+}
+
+/// The height of a front, side or back element (ISO/IEC 14496-3, Table
+/// 4.90).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Height {
+    Normal,
+    Top,
+    Bottom,
 }
 
 /// An audio channel element that a [`ProgramConfig`] lists.
@@ -75,17 +88,18 @@ impl ProgramConfig {
         r.skip(5 * num_valid_cc_elements as usize)?;
         r.byte_align();
         let comment_field_bytes = r.read(8)?;
-        // comment_field_data, as given: the height extension that ISO/IEC
-        // 14496-3 carries in it (Table 4.3) is not read.
-        let comment = (0..comment_field_bytes)
+        let comment: Vec<u8> = (0..comment_field_bytes)
             .map(|_| Ok(r.read(8)? as u8))
             .collect::<Result<_, Error>>()?;
+        let elements = front.len() + side.len() + back.len();
+        let heights = height_extension(&comment, elements);
         Ok(Self {
             front,
             side,
             back,
             lfe,
             comment,
+            heights,
         })
     }
 
@@ -117,10 +131,64 @@ impl ProgramConfig {
         elements.map(|e| if e.pair { 2 } else { 1 }).sum::<usize>() + self.lfe.len()
     }
 
-    /// The bytes of its comment field.
+    /// The bytes of its comment field, a `height_extension_element()` in it
+    /// included.
     pub fn comment(&self) -> &[u8] {
         &self.comment
     }
+
+    /// The height of each front, side and back element, in that order:
+    /// `None` for an element of a reserved height.
+    pub(crate) fn heights(&self) -> Vec<Option<Height>> {
+        let elements = self.front.len() + self.side.len() + self.back.len();
+        // "If no height extension element is transmitted, height
+        // information is set to "Normal height"" (ISO/IEC 14496-3, clause
+        // 4.5.1.3.1.1).
+        let Some(heights) = &self.heights else {
+            return vec![Some(Height::Normal); elements];
+        };
+        (heights.iter())
+            .map(|&height| match height {
+                0 => Some(Height::Normal),
+                1 => Some(Height::Top),
+                2 => Some(Height::Bottom),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The `*_element_height_info` of the `elements` front, side and back
+/// elements, where `comment` holds a `height_extension_element()` whose
+/// CRC matches (ISO/IEC 14496-3, Table 4.3).
+//
+// Spec gap: the height_extension_element() "may be embedded in
+// comment_field_data[i]" (ISO/IEC 14496-3, Table 4.3, note 1), and where in
+// it is not said. It is taken at the start of the comment, and may be
+// followed by other bytes of it.
+//
+// Spec gap: what a decoder does with a height_extension_element() whose CRC
+// does not match is not said. The comment is then taken as a comment
+// without one, as is one that only starts with the sync word by chance,
+// and its elements are of normal height.
+//
+// Spec reading: the height_extension_element() is of ISO/IEC 14496-3, and
+// is read in a program_config_element() of MPEG-2 AAC too, where a comment
+// that holds one by chance, sync word and CRC both, is as rare as anywhere.
+fn height_extension(comment: &[u8], elements: usize) -> Option<Vec<u8>> {
+    const PCE_HEIGHT_EXTENSION_SYNC: u8 = 0xAC;
+    // The sync word, two bits of each element, byte_alignment(), and the
+    // CRC, which protects all but itself (clause 4.5.1.3.1.2).
+    let protected = 1 + (2 * elements).div_ceil(8);
+    let (&crc, protected) = comment.get(..=protected)?.split_last()?;
+    if protected[0] != PCE_HEIGHT_EXTENSION_SYNC || crc8(protected.iter().copied()) != crc {
+        return None;
+    }
+    let bits = &protected[1..];
+    let heights = (0..elements)
+        .map(|i| (bits[i / 4] >> (6 - 2 * (i % 4))) & 0b11)
+        .collect();
+    Some(heights)
 }
 
 /// Reads `count` pairs of an `is_cpe` and a `tag_select`.
@@ -153,6 +221,102 @@ pub(crate) mod tests {
                 })
             })
             .collect()
+    }
+
+    /// The bits of a `program_config_element()` of these front, side and
+    /// back elements, each by whether it is a pair, `lfe` LFEs, and
+    /// `comment`, aligned from `before` bits before its start.
+    pub fn digits(
+        before: usize,
+        front: &[bool],
+        side: &[bool],
+        back: &[bool],
+        lfe: usize,
+        comment: &[u8],
+    ) -> String {
+        let mut digits = format!(
+            "0000 01 0011 {:04b} {:04b} {:04b} {lfe:02b} 000 0000 0 0 0",
+            front.len(),
+            side.len(),
+            back.len()
+        );
+        let elements = front.iter().chain(side).chain(back);
+        for (tag, &pair) in elements.enumerate() {
+            digits += &format!(" {} {:04b}", u8::from(pair), tag % 16);
+        }
+        for tag in 0..lfe {
+            digits += &format!(" {tag:04b}");
+        }
+        let bits = before + digits.bytes().filter(|&c| c != b' ').count();
+        digits += " ";
+        digits += &"0".repeat(bits.next_multiple_of(8) - bits);
+        digits += &format!(" {:08b}", comment.len());
+        for byte in comment {
+            digits += &format!(" {byte:08b}");
+        }
+        digits
+    }
+
+    /// A `program_config_element()` of these front, side and back elements,
+    /// `lfe` LFEs and `comment` (see [`digits`]).
+    pub fn program(
+        front: &[bool],
+        side: &[bool],
+        back: &[bool],
+        lfe: usize,
+        comment: &[u8],
+    ) -> ProgramConfig {
+        let data = bytes(&digits(0, front, side, back, lfe, comment));
+        ProgramConfig::read(&mut BitReader::new(&data)).unwrap()
+    }
+
+    /// A `height_extension_element()` of `heights`, with its CRC.
+    pub fn height_extension(heights: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xAC];
+        for chunk in heights.chunks(4) {
+            let byte =
+                (chunk.iter().enumerate()).fold(0, |byte, (i, &h)| byte | (h << (6 - 2 * i)));
+            bytes.push(byte);
+        }
+        bytes.push(crc8(bytes.iter().copied()));
+        bytes
+    }
+
+    #[test]
+    fn a_height_extension_gives_the_heights_of_the_elements() {
+        use Height::*;
+        let (front, back) = ([false, true, true], [true]);
+        let extension = height_extension(&[0, 0, 1, 2]);
+        let pce = program(&front, &[], &back, 0, &extension);
+        assert_eq!(pce.comment(), extension);
+        assert_eq!(
+            pce.heights(),
+            [Some(Normal), Some(Normal), Some(Top), Some(Bottom)]
+        );
+        // Other bytes may follow it in the comment.
+        let comment = [&extension[..], b"text"].concat();
+        let pce = program(&front, &[], &back, 0, &comment);
+        assert_eq!(pce.heights()[2], Some(Top));
+        // A reserved height.
+        let pce = program(&front, &[], &back, 0, &height_extension(&[0, 3, 0, 0]));
+        assert_eq!(pce.heights()[1], None);
+    }
+
+    #[test]
+    fn a_comment_without_a_height_extension_leaves_the_normal_height() {
+        let front = [false, true, true, true, true];
+        let normal = vec![Some(Height::Normal); 5];
+        let extension = height_extension(&[0, 0, 1, 1, 2]);
+        // Two bytes of heights: the sync word, then 10 bits and 6 of
+        // alignment, then the CRC.
+        assert_eq!(extension.len(), 4);
+        let mut wrong = extension.clone();
+        wrong[3] ^= 1;
+        for comment in [&b""[..], b"\xAC", &extension[..3], &wrong, b"no heights"] {
+            let pce = program(&front, &[], &[], 0, comment);
+            assert_eq!(pce.heights(), normal, "{comment:?}");
+        }
+        assert_ne!(program(&front, &[], &[], 0, &extension).heights(), normal);
     }
 
     /// 5.1 with a mixdown of each kind, a data stream and a coupling

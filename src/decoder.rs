@@ -136,7 +136,7 @@ struct AdtsStream {
 pub struct Samples<'a> {
     samples: &'a [f32],
     channels: usize,
-    speakers: Option<&'static [Speaker]>,
+    speakers: Option<&'a [Speaker]>,
     sample_rate: u32,
     sbr: bool,
     ps: bool,
@@ -161,11 +161,35 @@ impl<'a> Samples<'a> {
     }
 
     /// The speaker of each channel, in the order of the channels, where the
-    /// stream's channel configuration names them (Table 42, and Table 1.23
-    /// of ISO/IEC 14496-3): `None` where a `program_config_element()` or
-    /// the first `raw_data_block()` gives the channels. The two channels of
-    /// a single channel element with SBR are the left and right front
-    /// speakers.
+    /// stream places every channel; `None` where it does not.
+    ///
+    /// - A channel configuration names its speakers (Table 42, and Table
+    ///   1.23 of ISO/IEC 14496-3).
+    /// - Of a `program_config_element()`, the front channels are a center
+    ///   speaker, then the left and right front speakers, and of a second
+    ///   pair, the left and right front center speakers inside them. The
+    ///   side channels are one pair, the side surround speakers. The back
+    ///   channels are, from the outside in, the surround speakers and the
+    ///   rear surround speakers, then the rear center speaker; beside side
+    ///   channels, or of two single channel elements, the back pair is that
+    ///   of the rear surround speakers. One low frequency enhancement
+    ///   channel is the low frequency speaker. Elements that its height
+    ///   extension puts at the top or the bottom are the top or bottom
+    ///   speakers of their group: a center and a pair in front, a pair at
+    ///   the sides, a pair and a center at the back, and only in front at
+    ///   the bottom.
+    /// - Where the first `raw_data_block()` gives the channels, a single
+    ///   channel element before the others is the center speaker, one pair
+    ///   is the left and right front speakers, a single channel element
+    ///   after the pairs is the rear center speaker, and one low frequency
+    ///   enhancement channel is the low frequency speaker.
+    ///
+    /// It is `None` for a program or a first block of other elements: more
+    /// pairs in a group, or of a first block, than these, a single channel
+    /// element at the sides, more than one low frequency enhancement
+    /// channel, elements in an order that the standard does not have, or of
+    /// a reserved height. The two channels of a single
+    /// channel element with SBR are the left and right front speakers.
     pub fn speakers(&self) -> Option<&'a [Speaker]> {
         self.speakers
     }
@@ -216,7 +240,7 @@ impl Decoder {
             // The configuration is read only with the elements of its
             // channel configuration or with a program_config_element().
             None => Layout::configuration(u32::from(config.channel_configuration()))
-                .unwrap_or(Layout::Order(Vec::new())),
+                .unwrap_or_else(Layout::empty),
         };
         let sbr = match config.sbr() {
             Sbr::Unsignalled => SbrMode::Implicit,
@@ -557,7 +581,7 @@ impl Decoder {
     // Parametric stereo gives "the left and right channel" (ISO/IEC
     // 14496-3, clause 8.6.5.7), and so does the mono signal in two channels
     // in its place.
-    fn speakers(&self) -> Option<&'static [Speaker]> {
+    fn speakers(&self) -> Option<&[Speaker]> {
         match self.parametric() {
             true => Some(&[Speaker::FrontLeft, Speaker::FrontRight]),
             false => self.layout.as_ref()?.speakers(),
@@ -967,6 +991,16 @@ mod tests {
         format!("000 {tag:04b} {ics} ")
     }
 
+    /// A silent channel pair element.
+    fn cpe(tag: u8) -> String {
+        format!("001 {tag:04b} 0 {SILENT} {SILENT} ")
+    }
+
+    /// A silent LFE channel element.
+    fn lfe(tag: u8) -> String {
+        format!("011 {tag:04b} {SILENT} ")
+    }
+
     /// A configuration of AAC LC in mono at 48 kHz.
     fn mono() -> AudioSpecificConfig {
         AudioSpecificConfig::parse(&bytes("00010 0011 0001 000")).unwrap()
@@ -1221,15 +1255,61 @@ mod tests {
                 true => assert_eq!((samples.channels(), samples.len()), (0, 0)),
                 false => assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES)),
             }
-            assert_eq!(samples.speakers(), None);
+            let center = Some(&[Speaker::FrontCenter][..]);
+            assert_eq!(samples.speakers(), if mpeg4 { None } else { center });
             let second = frame(mpeg4, 0, &with);
             let samples = decoder
                 .decode_adts(&Frame::parse(&second).unwrap())
                 .unwrap();
             assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES));
-            // A program does not name its speakers by a configuration.
-            assert_eq!(samples.speakers(), None);
+            assert_eq!(samples.speakers(), center);
         }
+    }
+
+    #[test]
+    fn a_program_names_the_speakers_of_its_channels() {
+        use crate::program_config::tests::digits;
+        use Speaker::*;
+        // At the start of a block, after its 3 bits of ID_PCE.
+        let pce = |front: &[bool], back: &[bool], lfe| {
+            format!("101 {} ", digits(3, front, &[], back, lfe, b""))
+        };
+        // 5.1 as a program: front center, front pair, back pair, LFE.
+        let five_one = block(&[
+            pce(&[false, true], &[true], 1),
+            sce(0, SILENT),
+            cpe(1),
+            cpe(2),
+            lfe(0),
+        ]);
+        let stereo = block(&[pce(&[true], &[], 0), cpe(0)]);
+        let cases: [(&[u8], &[Speaker]); 2] = [
+            (
+                &five_one,
+                &[
+                    FrontCenter,
+                    FrontLeft,
+                    FrontRight,
+                    SurroundLeft,
+                    SurroundRight,
+                    LowFrequency,
+                ],
+            ),
+            (&stereo, &[FrontLeft, FrontRight]),
+        ];
+        for (block, expected) in cases {
+            let frame = frame(true, 0, block);
+            let frame = Frame::parse(&frame).unwrap();
+            let mut decoder = Decoder::from_adts(frame.header());
+            let samples = decoder.decode_adts(&frame).unwrap();
+            assert_eq!(samples.channels(), expected.len());
+            assert_eq!(samples.speakers(), Some(expected));
+        }
+        // A program of three pairs in front has no speakers.
+        let wide = block(&[pce(&[true, true, true], &[], 0), cpe(0), cpe(1), cpe(2)]);
+        let mut decoder = Decoder::from_raw(48_000, 0).unwrap();
+        let samples = decoder.decode(&wide).unwrap();
+        assert_eq!((samples.channels(), samples.speakers()), (6, None));
     }
 
     #[test]
@@ -1255,7 +1335,12 @@ mod tests {
         let mut decoder = Decoder::from_raw(48_000, 0).unwrap();
         let samples = decoder.decode(&block(&[sce(3, SILENT)])).unwrap();
         assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES));
-        assert_eq!(samples.speakers(), None);
+        assert_eq!(samples.speakers(), Some(&[Speaker::FrontCenter][..]));
+        // Those of two pairs, which the implicit mapping does not place,
+        // have no speakers.
+        let mut decoder = Decoder::from_raw(48_000, 0).unwrap();
+        let samples = decoder.decode(&block(&[cpe(0), cpe(1)])).unwrap();
+        assert_eq!((samples.channels(), samples.speakers()), (4, None));
         // A program in the first block gives them.
         let mut decoder = Decoder::from_raw(48_000, 0).unwrap();
         let with = block(&[pce.to_owned(), sce(0, SILENT)]);

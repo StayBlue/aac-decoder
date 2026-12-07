@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The channels of a stream whose `program_config_element()`, or whose
+  first `raw_data_block()`, places their speakers are positioned, rather
+  than discrete.
 - The codec parameters' profile is that of the `AudioSpecificConfig`, and
   rises to HE-AAC or HE-AAC v2 with the first packet decoded with SBR, or
   with parametric stereo.

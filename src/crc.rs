@@ -3,7 +3,8 @@
 
 //! The CRC-16 of ISO/IEC 11172-3 (clause 2.4.3.1, figure A.9), which
 //! ISO/IEC 13818-7 takes for the `crc_check` of ADTS (clause 8.1.3.2.2),
-//! and the CRC-10 of `bs_sbr_crc_bits` (ISO/IEC 14496-3, 4.5.2.8.1).
+//! the CRC-10 of `bs_sbr_crc_bits` (ISO/IEC 14496-3, 4.5.2.8.1), and the
+//! CRC-8 of `height_info_crc_check` (ISO/IEC 14496-3, 4.5.1.3.1.1).
 
 /// `G(X) = X^16 + X^15 + X^2 + 1`, without the implicit X^16 term.
 const GENERATOR: u16 = 0x8005;
@@ -56,6 +57,34 @@ pub fn crc10(bits: impl IntoIterator<Item = bool>) -> u16 {
         register = (register << 1) & 0x3FF;
         if feedback == 1 {
             register ^= GENERATOR_10;
+        }
+    }
+    register
+}
+
+/// `G(X) = X^8 + X^2 + X + 1`, without the X^8 term.
+const GENERATOR_8: u8 = 0b0000_0111;
+
+/// The CRC-8 of `height_info_crc_check` over `bytes`, from the all-ones
+/// state (ISO/IEC 14496-3, 4.5.1.3.1.1), their bits clocked most
+/// significant first as those of the CRC-16.
+//
+// Spec reading: the CRC is "generated as described in 7.3.4.6. of ISO/IEC
+// 23003-1", which is not among this decoder's sources. ISO/IEC 14496-3 gives
+// its polynomial, its initial state and the bits it protects, and transmits
+// it `rpchof`, the remainder's coefficients highest order first, as of the
+// CRC-16 of ADTS; the register is taken as that of the CRC-16, from the
+// initial state and without a final inversion, which neither standard
+// states.
+pub fn crc8(bytes: impl IntoIterator<Item = u8>) -> u8 {
+    let bits = (bytes.into_iter())
+        .flat_map(|byte| (0..8).rev().map(move |shift| (byte >> shift) & 1 == 1));
+    let mut register = 0xFFu8;
+    for bit in bits {
+        let feedback = u8::from(bit) ^ (register >> 7);
+        register <<= 1;
+        if feedback == 1 {
+            register ^= GENERATOR_8;
         }
     }
     register
@@ -132,5 +161,20 @@ mod tests {
             .map(|i| (((1 << 10) | GENERATOR_10) >> i) & 1 == 1);
         assert_eq!(crc10(generator), 0);
         assert_eq!(crc10([true]), GENERATOR_10);
+    }
+
+    #[test]
+    fn crc8_divides_by_its_generator() {
+        assert_eq!(crc8([]), 0xFF);
+        // Ones against the all-ones state only shift: 0xFF leaves zero.
+        assert_eq!(crc8([0xFF]), 0);
+        // From zero, this parameter set (poly 0x07, unreflected, no final
+        // XOR) is catalogued as CRC-8/SMBUS, whose check value over ASCII
+        // "123456789" is 0xF4.
+        assert_eq!(crc8([0xFF].into_iter().chain(*b"123456789")), 0xF4);
+        // The register after a message followed by its CRC is zero.
+        let message = [0xAC, 0b0101_1000];
+        let crc = crc8(message);
+        assert_eq!(crc8(message.into_iter().chain([crc])), 0);
     }
 }

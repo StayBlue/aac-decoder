@@ -74,11 +74,12 @@ const CODEC_INFO: CodecInfo = CodecInfo {
 /// `program_config_element()` in the stream gives them, or until one does,
 /// the elements of its first `raw_data_block()`.
 ///
-/// The samples are 32-bit floats at full scale 1.0. Where the stream's
-/// channel configuration names its speakers, the channels are positioned:
-/// [`Channels::Positioned`]. Otherwise, where a `program_config_element()`
-/// or the first `raw_data_block()` gives them, they are discrete:
-/// [`Channels::Discrete`], in the order that
+/// The samples are 32-bit floats at full scale 1.0. Where the decoder names
+/// the speakers of the channels, as
+/// [`Samples::speakers`](aac_decoder::Samples::speakers) describes, the
+/// channels are positioned: [`Channels::Positioned`]. Otherwise, or where
+/// two of its speakers would take one of Symphonia's positions, they are
+/// discrete: [`Channels::Discrete`], in the order that
 /// [`Samples::channels`](aac_decoder::Samples::channels) describes.
 ///
 /// The codec parameters may describe the stream only in part before the
@@ -671,10 +672,18 @@ mod tests {
             assert_eq!((buffer.spec().rate(), buffer.frames()), (48_000, 1024));
         }
         assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_LC));
-        // Whose channels are not given: those of the first block.
+        // Whose channels are not given: those of the first block, whose
+        // pair is that of the front speakers.
         let mut decoder = AacDecoder::try_new(&bare(48_000, None), &opts).unwrap();
         let buffer = decoder.decode_ref(&packet(&stereo_block())).unwrap();
-        assert_eq!(buffer.spec().channels(), &Channels::Discrete(2));
+        assert_eq!(buffer.spec().channels(), &Channels::Positioned(STEREO));
+        // Of two pairs, the speakers are not named.
+        let quad = bytes(&format!(
+            "001 0000 0 {SILENT} {SILENT} 001 0001 0 {SILENT} {SILENT} 111"
+        ));
+        let mut decoder = AacDecoder::try_new(&bare(48_000, None), &opts).unwrap();
+        let buffer = decoder.decode_ref(&packet(&quad)).unwrap();
+        assert_eq!(buffer.spec().channels(), &Channels::Discrete(4));
         // Discrete channels give the configuration of as many.
         let discrete = bare(48_000, Some(Channels::Discrete(2)));
         let mut decoder = AacDecoder::try_new(&discrete, &opts).unwrap();
@@ -915,5 +924,156 @@ mod tests {
         };
         assert!(mask.contains(Position::SIDE_LEFT | Position::REAR_LEFT));
         assert_eq!(mask.bits().count_ones(), 8);
+    }
+
+    /// The digits of a `program_config_element()` at the start of a block,
+    /// with its `ID_PCE`, of these front, side and back elements, each by
+    /// whether it is a pair, with tags from 0 in order, and `lfe` LFEs.
+    fn pce(front: &[bool], side: &[bool], back: &[bool], lfe: usize) -> String {
+        let mut digits = format!(
+            "101 0000 01 0011 {:04b} {:04b} {:04b} {lfe:02b} 000 0000 0 0 0",
+            front.len(),
+            side.len(),
+            back.len()
+        );
+        for (tag, &pair) in front.iter().chain(side).chain(back).enumerate() {
+            digits += &format!(" {} {tag:04b}", u8::from(pair));
+        }
+        for tag in 0..lfe {
+            digits += &format!(" {tag:04b}");
+        }
+        // byte_alignment() from the start of the block, and no comment.
+        let bits = digits.bytes().filter(|&c| c != b' ').count();
+        digits + " " + &"0".repeat(bits.next_multiple_of(8) - bits) + " 00000000 "
+    }
+
+    /// The block of a program of these front, side and back elements and
+    /// `lfe` LFEs, with its silent elements.
+    fn program_block(front: &[bool], side: &[bool], back: &[bool], lfe: usize) -> Vec<u8> {
+        let mut digits = pce(front, side, back, lfe);
+        for (tag, &pair) in front.iter().chain(side).chain(back).enumerate() {
+            digits += &match pair {
+                true => format!("001 {tag:04b} 0 {SILENT} {SILENT} "),
+                false => format!("000 {tag:04b} {SILENT} "),
+            };
+        }
+        for tag in 0..lfe {
+            digits += &format!("011 {tag:04b} {SILENT} ");
+        }
+        bytes(&(digits + "111"))
+    }
+
+    #[test]
+    fn a_program_positions_its_channels() {
+        const SCE: bool = false;
+        const CPE: bool = true;
+        let five_one = Position::FRONT_LEFT
+            | Position::FRONT_RIGHT
+            | Position::FRONT_CENTER
+            | Position::LFE1
+            | Position::REAR_LEFT
+            | Position::REAR_RIGHT;
+        // The front, side and back elements, each by whether it is a pair,
+        // the LFEs, and the channels.
+        type Case = (
+            &'static [bool],
+            &'static [bool],
+            &'static [bool],
+            usize,
+            Channels,
+        );
+        let cases: &[Case] = &[
+            (&[CPE], &[], &[], 0, Channels::Positioned(STEREO)),
+            (&[SCE, CPE], &[], &[CPE], 1, Channels::Positioned(five_one)),
+            // 7.1, of side and back channels.
+            (
+                &[SCE, CPE],
+                &[CPE],
+                &[CPE],
+                1,
+                Channels::Positioned(five_one | Position::SIDE_LEFT | Position::SIDE_RIGHT),
+            ),
+            // A single channel and an LFE.
+            (
+                &[SCE],
+                &[],
+                &[],
+                1,
+                Channels::Positioned(Position::FRONT_CENTER | Position::LFE1),
+            ),
+            // Three pairs in front, which the standard does not place.
+            (&[CPE, CPE, CPE], &[], &[], 0, Channels::Discrete(6)),
+        ];
+        let opts = AudioDecoderOptions::default();
+        for (front, side, back, lfe, expected) in cases {
+            let mut decoder = AacDecoder::try_new(&params(None), &opts).unwrap();
+            let frame = adts(0, &program_block(front, side, back, *lfe));
+            let buffer = decoder.decode_ref(&packet(&frame)).unwrap();
+            let groups = (front, side, back, lfe);
+            assert_eq!(buffer.spec().channels(), expected, "{groups:?}");
+            assert_eq!(decoder.codec_params().channels.as_ref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_channels_of_programs_take_their_positions_planes() {
+        use Speaker::*;
+        // The speakers that the decoder names for programs, in the order of
+        // its channels, and the planes of Symphonia that they take, in the
+        // order of its positions' bits.
+        let cases: &[(&[Speaker], &[usize])] = &[
+            // 5.1 of a front center, a front pair, a back pair, and an LFE:
+            // FL FR FC LFE1 RL RR.
+            (
+                &[
+                    FrontCenter,
+                    FrontLeft,
+                    FrontRight,
+                    SurroundLeft,
+                    SurroundRight,
+                    LowFrequency,
+                ],
+                &[2, 0, 1, 4, 5, 3],
+            ),
+            // 7.1, two pairs at the back: FL FR FC LFE1 RL RR SL SR.
+            (
+                &[
+                    FrontCenter,
+                    FrontLeft,
+                    FrontRight,
+                    SurroundLeft,
+                    SurroundRight,
+                    RearSurroundLeft,
+                    RearSurroundRight,
+                    LowFrequency,
+                ],
+                &[2, 0, 1, 6, 7, 4, 5, 3],
+            ),
+            // 7.1, of side and back channels, and a rear center.
+            (
+                &[
+                    FrontCenter,
+                    FrontLeft,
+                    FrontRight,
+                    SideSurroundLeft,
+                    SideSurroundRight,
+                    RearSurroundLeft,
+                    RearSurroundRight,
+                    RearCenter,
+                    LowFrequency,
+                ],
+                &[2, 0, 1, 7, 8, 4, 5, 6, 3],
+            ),
+            // A back pair of two SCEs, the rear surround speakers.
+            (
+                &[FrontLeft, FrontRight, RearSurroundLeft, RearSurroundRight],
+                &[0, 1, 2, 3],
+            ),
+        ];
+        for &(speakers, expected) in cases {
+            let (channels, planes) = channels(speakers.len(), Some(speakers));
+            assert!(matches!(channels, Channels::Positioned(_)), "{speakers:?}");
+            assert_eq!(planes, expected, "{speakers:?}");
+        }
     }
 }
