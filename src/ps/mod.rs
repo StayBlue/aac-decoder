@@ -169,23 +169,21 @@ impl Stereo {
             // sets the parameters of a kind not enabled to the default
             // (Tables 8.50 to 8.52), at "the positions defined by n_e", of
             // which there are none. Where IPD and OPD are not enabled, it
-            // says to hold h(b(k)) of the frame before (8.6.4.6.5), which
-            // is what the held parameters give where IID and ICC are.
-            // Where either is not, the coefficients of the held and
-            // default parameters, without phases, are taken for the whole
-            // frame.
-            if header.iid_mode.is_none() || header.icc_mode.is_none() {
-                let mut h = [[Complex::ZERO; 4]; MAX_BANDS];
-                let to = resolution.bands();
-                let iid = mixing::map(&frame.held.iid, header.iid_bands(), to);
-                let icc = mixing::map(&frame.held.icc, header.icc_bands(), to);
-                for (b, h) in h.iter_mut().enumerate().take(to) {
-                    let real = mixing::coefficients(iid[b], header.fine(), icc[b], header.rb());
-                    *h = real.map(|h| Complex::new(h, 0.0));
-                }
-                self.h = h;
-                *self.h_subbands = subband_coefficients(&self.h, resolution);
+            // sets H to h(b(k)) of the frame before (8.6.4.6.5), without
+            // its phases, which is what the held parameters give where IID
+            // and ICC are. Where either is not, the coefficients of the
+            // held and default parameters, without phases, are taken for
+            // the whole frame.
+            let mut h = [[Complex::ZERO; 4]; MAX_BANDS];
+            let to = resolution.bands();
+            let iid = mixing::map(&frame.held.iid, header.iid_bands(), to);
+            let icc = mixing::map(&frame.held.icc, header.icc_bands(), to);
+            for (b, h) in h.iter_mut().enumerate().take(to) {
+                let real = mixing::coefficients(iid[b], header.fine(), icc[b], header.rb());
+                *h = real.map(|h| Complex::new(h, 0.0));
             }
+            self.h = h;
+            *self.h_subbands = subband_coefficients(&self.h, resolution);
         }
         let subbands = resolution.subbands();
         let mut s = [Complex::ZERO; MAX_SUBBANDS];
@@ -335,4 +333,73 @@ fn interpolate(
         (from, start) = (to, Some(border));
     }
     *from
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitstream::{Header, Indices};
+
+    /// A frame of no envelopes and IPD and OPD not enabled takes `h(b(k))`
+    /// of the frame before, without the phases that rotated it there
+    /// (8.6.4.6.5).
+    #[test]
+    fn a_frame_without_envelopes_or_phases_drops_the_phases_before() {
+        let header = Header {
+            iid_mode: Some(0),
+            icc_mode: Some(0),
+            ext: true,
+        };
+        let mut indices = Indices::default();
+        (indices.iid, indices.icc) = ([3; MAX_BANDS], [2; MAX_BANDS]);
+        (indices.ipd, indices.opd) = ([2; MAX_BANDS], [1; MAX_BANDS]);
+        let phased = Frame {
+            header,
+            ipdopd: true,
+            borders: vec![SLOTS - 1],
+            envelopes: vec![indices],
+            held: indices,
+        };
+        (indices.ipd, indices.opd) = ([0; MAX_BANDS], [0; MAX_BANDS]);
+        let held = Frame {
+            header,
+            ipdopd: false,
+            borders: Vec::new(),
+            envelopes: Vec::new(),
+            held: indices,
+        };
+        let x = [[Complex::ZERO; SYNTHESIS_BANDS]; SLOTS];
+        let subsamples = Subsamples {
+            x: &x,
+            ahead: [[Complex::ZERO; SPLIT]; DELAY],
+            sbr_end: 32,
+        };
+        let mut stereo = Stereo::new(SYNTHESIS_BANDS);
+        let mut synthesis = Synthesis::new(SYNTHESIS_BANDS);
+        let (mut left, mut right) = ([0.0; 2048], [0.0; 2048]);
+        stereo.decode(
+            &subsamples,
+            Some(&phased),
+            &mut synthesis,
+            &mut left,
+            &mut right,
+        );
+        assert!(stereo.h[..20].iter().flatten().any(|h| h.im.abs() > 1e-3));
+        stereo.decode(
+            &subsamples,
+            Some(&held),
+            &mut synthesis,
+            &mut left,
+            &mut right,
+        );
+        for h in &stereo.h[..20] {
+            let real = mixing::coefficients(3, false, 2, false);
+            for (h, real) in h.iter().zip(real) {
+                assert!(
+                    (h.re - real).abs() < 1e-12 && h.im == 0.0,
+                    "{h:?} for {real}"
+                );
+            }
+        }
+    }
 }
