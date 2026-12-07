@@ -56,6 +56,14 @@ impl fmt::Display for Error {
     }
 }
 
+impl Invalid {
+    /// The field or the rule that the data breaks, as its
+    /// [`Display`](fmt::Display) gives it.
+    pub fn reason(&self) -> &'static str {
+        self.0
+    }
+}
+
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
