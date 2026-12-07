@@ -39,8 +39,8 @@ pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 ///
 /// It decodes the stream's `raw_data_block()`s in order, each into
 /// [`BLOCK_SAMPLES`] samples of each channel, or twice as many where SBR
-/// doubles the sampling frequency, and keeps from each what the next one
-/// overlaps.
+/// doubles the sampling frequency. Each block's samples depend on the
+/// blocks before it.
 ///
 /// Where the [`AudioSpecificConfig`] does not say whether the stream
 /// carries SBR, as in ADTS, the first `raw_data_block()` decoded says it:
@@ -53,9 +53,9 @@ pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 /// in both otherwise; unless its [`AudioSpecificConfig`] says that it
 /// carries no parametric stereo, when it gives one.
 ///
-/// The samples of the first block overlap silence, as no window sequence
-/// comes before it. The caller removes the samples that the container says
-/// an encoder put before the signal, if it says.
+/// The first block is decoded as if silence came before it. The caller
+/// removes the samples that the container says an encoder put before the
+/// signal, if it says.
 ///
 /// A stream of MPEG-4 audio in ADTS frames of channel configuration 0 gives
 /// no samples until a `program_config_element()` gives its channels; one of
@@ -63,12 +63,14 @@ pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 /// channels of its first `raw_data_block()` until then.
 ///
 /// The samples are within half of `f32::MAX` of zero. A block whose
-/// samples, or those it leaves for the next block to overlap, would not be
-/// is an error.
+/// samples would not be is an error.
 ///
 /// After an error, the decoder is as it was before the block or frame that
 /// gave it: the next one decodes as if that one had been left out of the
 /// stream.
+//
+// A block that leaves the next more than half of `f32::MAX` to overlap is
+// an error too (see `LIMIT`).
 #[derive(Clone, Debug)]
 pub struct Decoder {
     config: Config,
@@ -212,7 +214,7 @@ impl<'a> Samples<'a> {
     /// the sampling frequency of the stream's AAC LC, or at that frequency
     /// where SBR is downsampled. Once a stream's first `raw_data_block()`
     /// is decoded, it is the same for each of its blocks, also those that
-    /// carry no SBR data, which SBR only upsamples.
+    /// carry no SBR data.
     pub fn sbr(&self) -> bool {
         self.sbr
     }
@@ -220,8 +222,8 @@ impl<'a> Samples<'a> {
     /// Whether parametric stereo (PS) gave the two channels of a single
     /// channel element with SBR, in the block or in any block of the ADTS
     /// frame, rather than its mono signal in both. It does in each block
-    /// that carries PS data, from the first that the decoding of PS can
-    /// start from.
+    /// that carries PS data, from the first whose PS data can start its
+    /// decoding (ISO/IEC 14496-3, clause 8.6.6.2).
     pub fn ps(&self) -> bool {
         self.ps
     }
