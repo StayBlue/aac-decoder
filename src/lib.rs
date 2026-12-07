@@ -53,6 +53,7 @@ pub mod adts;
 mod audio_specific_config;
 mod bitstream;
 mod channel_configuration;
+mod coupling;
 mod crc;
 mod decoder;
 mod error;
@@ -60,6 +61,7 @@ mod fft;
 mod filterbank;
 mod huffman;
 mod layout;
+mod noise;
 mod program_config;
 mod quantization;
 // Parts of it that only `internals` reads until the decoder reads them.
@@ -67,6 +69,8 @@ mod quantization;
 mod raw_data_block;
 mod sampling_frequency;
 mod scalefactor_bands;
+mod stereo;
+mod tns;
 
 pub use audio_specific_config::{AudioSpecificConfig, Ps, Sbr};
 pub use decoder::{BLOCK_SAMPLES, Decoder, Samples};
@@ -86,4 +90,5 @@ pub mod internals {
         RawDataBlock, SbrPayload, adts_blocks,
     };
     pub use crate::sampling_frequency::SamplingFrequency;
+    pub use crate::scalefactor_bands::swb_offsets;
 }

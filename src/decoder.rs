@@ -4,12 +4,14 @@
 //! The decoding of a stream's `raw_data_block()`s into PCM samples.
 
 use crate::adts::{Frame, Header};
+use crate::coupling::{self, Coupled};
 use crate::filterbank::Filterbank;
 use crate::layout::Layout;
+use crate::noise::Noise;
 use crate::raw_data_block::ics::{COEFFICIENTS, ChannelStream};
-use crate::raw_data_block::{Config, Element, RawDataBlock, adts_blocks};
+use crate::raw_data_block::{Config, CouplingChannel, Element, RawDataBlock, adts_blocks};
 use crate::sampling_frequency::SamplingFrequency;
-use crate::{AudioSpecificConfig, Error, Unsupported, quantization};
+use crate::{AudioSpecificConfig, Error, quantization, stereo, tns};
 
 /// The samples of a channel's full scale.
 //
@@ -20,6 +22,12 @@ use crate::{AudioSpecificConfig, Error, Unsupported, quantization};
 // (clause 7.1.2.2). The output after the overlap and add is taken as that
 // of the IMDCT, and scaled from the one to the other.
 const FULL_SCALE: f64 = 32_768.0;
+
+/// The largest magnitude of a sample, and of what a filterbank keeps for
+/// the next block to overlap, before its scaling to full scale: half of
+/// `f32::MAX` after it, so that what one block leaves to overlap never by
+/// itself puts the next out of range.
+const LIMIT: f64 = f32::MAX as f64 / 2.0 * FULL_SCALE;
 
 /// The samples of each channel in a `raw_data_block()`.
 pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
@@ -38,6 +46,10 @@ pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 /// no samples until a `program_config_element()` gives its channels; one of
 /// MPEG-2 AAC takes the channels of its first `raw_data_block()` until then.
 ///
+/// The samples are within half of `f32::MAX` of zero. A block whose
+/// samples, or those it leaves for the next block to overlap, would not be
+/// is an error.
+///
 /// After an error, the decoder is as it was before the block or frame that
 /// gave it: the next one decodes as if that one had been left out of the
 /// stream.
@@ -55,6 +67,11 @@ pub struct Decoder {
     adts: Option<AdtsStream>,
     /// The filterbank of each channel of the layout.
     filterbanks: Vec<Filterbank>,
+    /// The filterbank of each independently switched coupling channel, by
+    /// its `element_instance_tag`.
+    couplings: Vec<(u8, Filterbank)>,
+    /// The generator of perceptual noise substitution's noise.
+    noise: Noise,
     /// The samples of the last block or frame, interleaved.
     output: Vec<f32>,
 }
@@ -175,6 +192,8 @@ impl Decoder {
             program_configs,
             adts,
             filterbanks: vec![Filterbank::default(); channels],
+            couplings: Vec::new(),
+            noise: Noise::default(),
             output: Vec::new(),
         }
     }
@@ -240,12 +259,8 @@ impl Decoder {
                 }
             }
             for element in &block.elements {
-                match element {
-                    Element::Single { channel, .. } | Element::Lfe { channel, .. } => {
-                        supported(channel)?;
-                    }
-                    Element::Pair(_) => return Err(tool("channel_pair_element()")),
-                    Element::Coupling(_) => return Err(tool("coupling_channel_element()")),
+                if let Element::Coupling(coupling) = element {
+                    targets(block, coupling)?;
                 }
             }
             if layout.is_none() && !self.config.mpeg4 {
@@ -273,37 +288,208 @@ impl Decoder {
         if channels == 0 {
             return Err(Error::invalid("a raw_data_block() without channels"));
         }
+        // What decoding changes, to restore if the samples go out of range.
+        let before = (
+            self.layout.clone(),
+            self.filterbanks.clone(),
+            self.couplings.clone(),
+            self.noise.clone(),
+        );
         if self.layout.as_ref() != Some(&layout) {
             // "At any time when a given PCE ... defines a new (as opposed to
             // repeated) program, the decoder is not obliged to provide
             // audio signal continuity" (clause 8.5.3.2): the channels start
             // anew.
             self.filterbanks = vec![Filterbank::default(); channels];
+            self.couplings.clear();
             self.layout = Some(layout);
         }
         let placed: Vec<_> = (blocks.iter().zip(&placements))
             .filter_map(|(block, placement)| Some((block, placement.as_ref()?)))
             .collect();
-        self.output.clear();
-        self.output
-            .resize(placed.len() * channels * BLOCK_SAMPLES, 0.0);
-        let outputs = self.output.chunks_exact_mut(channels * BLOCK_SAMPLES);
-        let frequency = self.config.frequency;
+        let mut output = std::mem::take(&mut self.output);
+        output.clear();
+        output.resize(placed.len() * channels * BLOCK_SAMPLES, 0.0);
+        let outputs = output.chunks_exact_mut(channels * BLOCK_SAMPLES);
+        let mut within = true;
         for ((block, placement), output) in placed.into_iter().zip(outputs) {
-            for (element, &first) in block.elements.iter().zip(placement) {
-                let (Element::Single { channel, .. } | Element::Lfe { channel, .. }) = element
+            within &= self.decode_block(block, placement, output, channels);
+        }
+        let filterbanks = self
+            .filterbanks
+            .iter()
+            .chain(self.couplings.iter().map(|(_, f)| f));
+        within &= filterbanks.into_iter().all(|f| f.overlap_within(LIMIT));
+        self.output = output;
+        if !within {
+            (self.layout, self.filterbanks, self.couplings, self.noise) = before;
+            return Err(Error::invalid(
+                "a raw_data_block() whose samples are out of range",
+            ));
+        }
+        Ok(self.samples())
+    }
+
+    /// Decodes `block`, whose elements' channels start at `placement` in
+    /// the output, into `output`, the samples of its `channels` channels,
+    /// interleaved, and returns whether they are within [`LIMIT`].
+    fn decode_block(
+        &mut self,
+        block: &RawDataBlock<'_>,
+        placement: &[Option<usize>],
+        output: &mut [f32],
+        channels: usize,
+    ) -> bool {
+        let frequency = self.config.frequency;
+        // The spectral coefficients of each channel of each element, those
+        // of element i from first[i] on: reconstructed, with their noise
+        // substituted and a pair's joint coding decoded. Figure 4.2 of
+        // ISO/IEC 14496-3 decodes M/S before PNS and intensity after it;
+        // as M/S leaves bands of noise or intensity alone, and intensity
+        // and the noise of both channels change only the right channel's,
+        // the order of the three makes no difference.
+        let mut first = Vec::with_capacity(block.elements.len());
+        let mut spectra: Vec<[f64; COEFFICIENTS]> = Vec::new();
+        for element in &block.elements {
+            first.push(spectra.len());
+            for stream in streams(element) {
+                let mut spec = [0.0; COEFFICIENTS];
+                quantization::reconstruct(stream, frequency, &mut spec);
+                self.noise.substitute(stream, frequency, &mut spec);
+                if let Element::Coupling(_) = element {
+                    // Spec gap: clause 12.3.3 says to "decode spectral
+                    // coefficients of embedded single_channel_element into
+                    // buffer "cc_spectrum[]"", and that a dependently
+                    // switched coupling channel "only needs to be decoded
+                    // as far as the frequency domain"; ISO/IEC 14496-3 adds
+                    // "(no pseudo code is given for this task)" (clause
+                    // 4.6.8.3.3). Neither says whether the frequency domain
+                    // is before or after the channel's TNS, which, where it
+                    // is coupled before the target's TNS, would filter its
+                    // coefficients a second time, by the target's filters.
+                    // It is after: the coupling channel is decoded as a
+                    // single_channel_element() up to the filterbank before
+                    // it is coupled, in either domain, as the reference
+                    // waveforms of ISO/IEC 14496-26's al07 sequences need;
+                    // the test is
+                    // `al_sequences_decode_to_their_reference_waveforms`.
+                    tns::decode(stream, frequency, &mut spec);
+                }
+                spectra.push(spec);
+            }
+            if let Element::Pair(pair) = element {
+                let [.., left, right] = &mut spectra[..] else {
+                    continue;
+                };
+                stereo::decode(pair, frequency, left, right);
+            }
+        }
+        // Dependently switched coupling before TNS, TNS, and dependently
+        // switched coupling after it.
+        self.couple_spectra(block, &first, &mut spectra, false);
+        for (element, &first) in block.elements.iter().zip(&first) {
+            // A coupling channel's own TNS is decoded above.
+            if let Element::Coupling(_) = element {
+                continue;
+            }
+            for (stream, spec) in streams(element).zip(&mut spectra[first..]) {
+                tns::decode(stream, frequency, spec);
+            }
+        }
+        self.couple_spectra(block, &first, &mut spectra, true);
+        // The filterbank of each channel of the output.
+        let mut samples = vec![[0.0; COEFFICIENTS]; channels];
+        for ((element, &first), &c) in block.elements.iter().zip(&first).zip(placement) {
+            let Some(c) = c else { continue };
+            let streams = streams(element).zip(&spectra[first..]);
+            for ((stream, spec), c) in streams.zip(c..) {
+                // The layout placed the element within its channels.
+                let (Some(filterbank), Some(out)) =
+                    (self.filterbanks.get_mut(c), samples.get_mut(c))
                 else {
                     continue;
                 };
-                // The layout placed the element within its channels.
-                let Some(c) = first else { continue };
-                let Some(filterbank) = self.filterbanks.get_mut(c) else {
-                    continue;
-                };
-                synthesize(channel, frequency, filterbank, output, c, channels);
+                let info = &stream.info;
+                filterbank.synthesize(spec, info.window_sequence, info.window_shape, out);
             }
         }
-        Ok(self.samples())
+        // Independently switched coupling, in the time domain.
+        for (element, &first) in block.elements.iter().zip(&first) {
+            let Element::Coupling(coupling) = element else {
+                continue;
+            };
+            if !coupling.independently_switched {
+                continue;
+            }
+            let at = match self
+                .couplings
+                .iter()
+                .position(|(tag, _)| *tag == coupling.tag)
+            {
+                Some(at) => at,
+                None => {
+                    self.couplings.push((coupling.tag, Filterbank::default()));
+                    self.couplings.len() - 1
+                }
+            };
+            let info = &coupling.channel.info;
+            let mut out = [0.0; COEFFICIENTS];
+            let filterbank = &mut self.couplings[at].1;
+            filterbank.synthesize(
+                &spectra[first],
+                info.window_sequence,
+                info.window_shape,
+                &mut out,
+            );
+            for coupled in coupling::coupled(coupling) {
+                let Some(c) = output_channel(block, placement, coupled) else {
+                    continue;
+                };
+                let gain = coupling::common_gain(coupling, coupled);
+                for (sample, &x) in samples[c].iter_mut().zip(&out) {
+                    *sample += gain * x;
+                }
+            }
+        }
+        for (c, samples) in samples.iter().enumerate() {
+            let interleaved = output.iter_mut().skip(c).step_by(channels);
+            for (output, &sample) in interleaved.zip(samples) {
+                *output = (sample / FULL_SCALE) as f32;
+            }
+        }
+        // Neither infinite nor NaN.
+        samples.iter().flatten().all(|x| x.abs() <= LIMIT)
+    }
+
+    /// Adds the coefficients of `block`'s dependently switched coupling
+    /// channels, of those coupled after TNS where `after_tns` and before
+    /// it otherwise, to their targets' in `spectra`.
+    fn couple_spectra(
+        &self,
+        block: &RawDataBlock<'_>,
+        first: &[usize],
+        spectra: &mut [[f64; COEFFICIENTS]],
+        after_tns: bool,
+    ) {
+        for (element, &at) in block.elements.iter().zip(first) {
+            let Element::Coupling(coupling) = element else {
+                continue;
+            };
+            if coupling.independently_switched || coupling.after_tns != after_tns {
+                continue;
+            }
+            let source = spectra[at];
+            for coupled in coupling::coupled(coupling) {
+                // The block was checked to hold every target.
+                let Some(target) = target(block, coupled) else {
+                    continue;
+                };
+                let Some(dest) = spectra.get_mut(first[target] + coupled.channel) else {
+                    continue;
+                };
+                coupling::couple(coupling, coupled, self.config.frequency, &source, dest);
+            }
+        }
     }
 
     fn samples(&self) -> Samples<'_> {
@@ -315,42 +501,66 @@ impl Decoder {
     }
 }
 
-/// The error for a tool this version does not decode yet.
-fn tool(name: &'static str) -> Error {
-    Error::Unsupported(Unsupported::Tool(name))
+/// The channel streams of `element`, in order.
+fn streams(element: &Element) -> impl Iterator<Item = &ChannelStream> {
+    let streams: &[ChannelStream] = match element {
+        Element::Single { channel, .. } | Element::Lfe { channel, .. } => {
+            std::slice::from_ref(channel)
+        }
+        Element::Pair(pair) => &pair.channels,
+        Element::Coupling(coupling) => std::slice::from_ref(&coupling.channel),
+    };
+    streams.iter()
 }
 
-/// Whether the decoder decodes all that `channel` uses.
-fn supported(channel: &ChannelStream) -> Result<(), Error> {
-    if channel.tns.is_some() {
-        return Err(tool("tns_data()"));
-    }
-    let bands = channel.band_types.iter().flatten();
-    if bands.clone().any(|band| band.is_noise()) {
-        return Err(tool("perceptual noise substitution"));
+/// The index in `block` of the element whose channel `coupled` is.
+fn target(block: &RawDataBlock<'_>, coupled: Coupled) -> Option<usize> {
+    block.elements.iter().position(|element| match element {
+        Element::Single { tag, .. } => !coupled.is_cpe && *tag == coupled.tag,
+        Element::Pair(pair) => coupled.is_cpe && pair.tag == coupled.tag,
+        _ => false,
+    })
+}
+
+/// The output channel of the channel `coupled`, of an element of `block`
+/// whose elements' channels start at `placement`.
+fn output_channel(
+    block: &RawDataBlock<'_>,
+    placement: &[Option<usize>],
+    coupled: Coupled,
+) -> Option<usize> {
+    Some((*placement.get(target(block, coupled)?)?)? + coupled.channel)
+}
+
+/// Checks that `block` holds the channels that `coupling` is coupled to,
+/// whose windows are its own where it is dependently switched.
+fn targets(block: &RawDataBlock<'_>, coupling: &CouplingChannel) -> Result<(), Error> {
+    for coupled in coupling::coupled(coupling) {
+        // "cc_target_tag_select: shall only be encoded with a binary value
+        // equal to the element_instance_tag of a single_channel_element or
+        // a channel_pair_element of the current frame" (ISO/IEC 14496-26,
+        // clause 7.4.1.2.2.6).
+        let target = (target(block, coupled).and_then(|i| block.elements.get(i)))
+            .and_then(|element| streams(element).nth(coupled.channel))
+            .ok_or(Error::invalid(
+                "a coupling_channel_element() whose target is not in its raw_data_block()",
+            ))?;
+        // "A dependently switched CCE ... must have a window state that
+        // matches all of the target SCE and CPE channels that it is coupled
+        // onto" (clause 12.3.3): their coefficients are added window by
+        // window.
+        // Spec reading: of the window state, "window_sequence and
+        // window_shape", only the window_sequence is required to match:
+        // the coefficients of the same windows add whatever the shapes,
+        // which only the target's filterbank uses.
+        let info = &coupling.channel.info;
+        if !coupling.independently_switched && target.info.window_sequence != info.window_sequence {
+            return Err(Error::invalid(
+                "a dependently switched coupling_channel_element() of other windows than its target's",
+            ));
+        }
     }
     Ok(())
-}
-
-/// Decodes `channel` with `filterbank` into channel `c` of `output`, whose
-/// samples of `channels` channels are interleaved.
-fn synthesize(
-    channel: &ChannelStream,
-    frequency: SamplingFrequency,
-    filterbank: &mut Filterbank,
-    output: &mut [f32],
-    c: usize,
-    channels: usize,
-) {
-    let mut spec = [0.0; COEFFICIENTS];
-    let mut out = [0.0; COEFFICIENTS];
-    quantization::reconstruct(channel, frequency, &mut spec);
-    let info = &channel.info;
-    filterbank.synthesize(&spec, info.window_sequence, info.window_shape, &mut out);
-    let samples = output.iter_mut().skip(c).step_by(channels);
-    for (output, &sample) in samples.zip(&out) {
-        *output = (sample / FULL_SCALE) as f32;
-    }
 }
 
 #[cfg(test)]
@@ -448,25 +658,127 @@ mod tests {
                 "a raw_data_block() whose elements differ from the configuration's"
             ))
         );
+        // Six bands of noise, global gain 255, the first of noise energy
+        // 255 - 90 - 256 + 511, each after 60 more: out of range.
+        let difference_60 = "1111111111111110011 ";
+        let loud = format!(
+            "11111111 0 00 0 000110 0 1101 00110 111111111 {} 0 0 0",
+            difference_60.repeat(5)
+        );
+        assert_eq!(
+            decoder.decode(&block(&[sce(0, &loud)])),
+            Err(Error::invalid(
+                "a raw_data_block() whose samples are out of range"
+            ))
+        );
         assert_eq!(decoder.decode(&second).unwrap().interleaved(), expected);
     }
 
+    /// A configuration of AAC LC in stereo at 48 kHz.
+    fn stereo() -> AudioSpecificConfig {
+        AudioSpecificConfig::parse(&bytes("00010 0011 0010 000")).unwrap()
+    }
+
     #[test]
-    fn tools_not_decoded_yet_are_refused() {
+    fn a_pair_decodes_its_middle_and_side() {
+        // A common long window of one band, M/S in every band: a middle
+        // of (1, 0) and a side of (1, -1).
+        let common = "0 00 0 000001 0 10";
+        let stream = |y: i32, z: i32| {
+            format!(
+                "10110100 0110 00001 0 0 0 0 {} {}",
+                book6(y, z),
+                book6(0, 0)
+            )
+        };
+        let cpe = format!("001 0000 1 {common} {} {} ", stream(1, 0), stream(1, -1));
+        let mut decoder = Decoder::new(&stereo());
+        let mut output = Vec::new();
+        for elements in [[cpe], [format!("001 0000 0 {SILENT} {SILENT} ")]] {
+            let samples = decoder.decode(&block(&elements)).unwrap();
+            assert_eq!((samples.channels(), samples.len()), (2, BLOCK_SAMPLES));
+            output.extend_from_slice(samples.interleaved());
+        }
+        // Left (2, -1), right (0, 1).
+        let gain = 2f64.powi(20);
+        let left = expected(&[(0, 2.0 * gain), (1, -gain)]);
+        let right = expected(&[(1, gain)]);
+        for (n, (frame, (&l, &r))) in output
+            .chunks_exact(2)
+            .zip(left.iter().zip(&right))
+            .enumerate()
+        {
+            assert!(
+                (f64::from(frame[0]) - l).abs() < 1e-8,
+                "{n}: {} against {l}",
+                frame[0]
+            );
+            assert!(
+                (f64::from(frame[1]) - r).abs() < 1e-8,
+                "{n}: {} against {r}",
+                frame[1]
+            );
+        }
+    }
+
+    /// A coupling channel element of tag 0 coupled onto the SCE of tag
+    /// `target`, at the gain of the first list, 1, of the stream `ics`.
+    fn cce(target: u8, independently_switched: bool, after_tns: bool, ics: &str) -> String {
+        let (ind, domain) = (u8::from(independently_switched), u8::from(after_tns));
+        format!("010 0000 {ind} 000 0 {target:04b} {domain} 0 00 {ics} ")
+    }
+
+    #[test]
+    fn coupling_channels_are_added_to_their_targets() {
+        // A silent SCE with a coupling channel of the lines (1, -1) decodes
+        // as an SCE of those lines, however the channel is coupled.
+        let mut alone = Decoder::new(&mono());
+        let mut expected = Vec::new();
+        for ics in [pair(1, -1), SILENT.to_owned()] {
+            expected
+                .extend_from_slice(alone.decode(&block(&[sce(0, &ics)])).unwrap().interleaved());
+        }
+        for (independently_switched, after_tns) in [(false, false), (false, true), (true, false)] {
+            let mut decoder = Decoder::new(&mono());
+            let mut output = Vec::new();
+            for ics in [pair(1, -1), SILENT.to_owned()] {
+                let elements = [
+                    cce(0, independently_switched, after_tns, &ics),
+                    sce(0, SILENT),
+                ];
+                output.extend_from_slice(decoder.decode(&block(&elements)).unwrap().interleaved());
+            }
+            for (n, (&x, &y)) in output.iter().zip(&expected).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-7,
+                    "{independently_switched} {after_tns}, {n}: {x} against {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coupling_channels_need_their_targets() {
         let mut decoder = Decoder::new(&mono());
-        // A CPE of two silent streams.
-        let pair = block(&[format!("001 0000 0 {SILENT} {SILENT} ")]);
         assert_eq!(
-            decoder.decode(&pair),
-            Err(Error::Unsupported(Unsupported::Tool(
-                "channel_pair_element()"
-            )))
+            decoder.decode(&block(&[sce(0, SILENT), cce(1, false, false, SILENT)])),
+            Err(Error::invalid(
+                "a coupling_channel_element() whose target is not in its raw_data_block()"
+            ))
         );
-        // tns_data_present, with one filter of order 0.
-        let tns = "01100100 0 00 0 000000 0 0 1 01 0 000000 00000 0";
+        // Short windows coupled onto a long one.
+        let short = "01100100 0 10 0 0000 0000000 0 0 0";
         assert_eq!(
-            decoder.decode(&block(&[sce(0, tns)])),
-            Err(Error::Unsupported(Unsupported::Tool("tns_data()")))
+            decoder.decode(&block(&[sce(0, SILENT), cce(0, false, false, short)])),
+            Err(Error::invalid(
+                "a dependently switched coupling_channel_element() of other windows than its target's"
+            ))
+        );
+        // Independently switched, they may have any.
+        assert!(
+            decoder
+                .decode(&block(&[sce(0, SILENT), cce(0, true, false, short)]))
+                .is_ok()
         );
     }
 

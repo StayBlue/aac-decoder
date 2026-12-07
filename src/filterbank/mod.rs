@@ -59,6 +59,12 @@ impl Default for Filterbank {
 }
 
 impl Filterbank {
+    /// Whether every sample it keeps for the next window sequence to
+    /// overlap is within `limit` of zero.
+    pub fn overlap_within(&self, limit: f64) -> bool {
+        self.overlap.iter().all(|x| x.abs() <= limit)
+    }
+
     /// The output samples `out_{i,n}` of a window sequence of `sequence`
     /// and `shape`, whose lines are `spec`, in window order, into `out`.
     pub fn synthesize(

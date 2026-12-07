@@ -13,7 +13,7 @@ use std::process::Command;
 
 use aac_decoder::Decoder;
 use aac_decoder::adts::{Frame, RawDataBlocks};
-use aac_decoder::internals::{Codebook, Element, WindowSequence, adts_blocks};
+use aac_decoder::internals::{Codebook, Element, MsMask, WindowSequence, adts_blocks};
 
 const RATE: u32 = 44_100;
 
@@ -196,21 +196,40 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// How many of a stream's channels' window sequences used each tool.
+#[derive(Debug, Default)]
+struct Tools {
+    short: usize,
+    tns: usize,
+    ms: usize,
+    intensity: usize,
+}
+
 /// Decodes the ADTS stream at `path` with this decoder: its samples,
-/// interleaved, and how many of its window sequences were of eight short
-/// windows.
-fn decode(path: &Path) -> (Vec<f32>, usize) {
+/// interleaved, and the tools its window sequences used.
+fn decode(path: &Path) -> (Vec<f32>, Tools) {
     let data = std::fs::read(path).unwrap();
     let mut rest = data.as_slice();
     let mut decoder = None;
-    let (mut samples, mut short) = (Vec::new(), 0);
+    let (mut samples, mut tools) = (Vec::new(), Tools::default());
     while !rest.is_empty() {
         let frame = Frame::parse(rest).unwrap();
         for block in adts_blocks(&frame).unwrap() {
             for element in &block.elements {
-                if let Element::Single { channel, .. } = element {
-                    short +=
-                        usize::from(channel.info.window_sequence == WindowSequence::EightShort);
+                let channels = match element {
+                    Element::Single { channel, .. } => std::slice::from_ref(&**channel),
+                    Element::Pair(pair) => {
+                        tools.ms += usize::from(pair.ms_mask != MsMask::None);
+                        &pair.channels[..]
+                    }
+                    _ => &[],
+                };
+                for channel in channels {
+                    let info = &channel.info;
+                    tools.short += usize::from(info.window_sequence == WindowSequence::EightShort);
+                    tools.tns += usize::from(channel.tns.is_some());
+                    let mut bands = channel.band_types.iter().flatten();
+                    tools.intensity += usize::from(bands.any(|b| b.is_intensity()));
                 }
             }
         }
@@ -218,7 +237,7 @@ fn decode(path: &Path) -> (Vec<f32>, usize) {
         samples.extend_from_slice(decoder.decode_adts(&frame).unwrap().interleaved());
         rest = &rest[frame.header().frame_length()..];
     }
-    (samples, short)
+    (samples, tools)
 }
 
 /// Whether `samples` are within `2^-(K-1) / sqrt(12)` RMS of `reference`,
@@ -247,41 +266,45 @@ fn agrees(samples: &[f32], reference: &[f32]) -> Result<(), String> {
     }
 }
 
-/// ffmpeg's AAC LC of one channel, without the tools this version does not
-/// decode yet, decodes to the samples that ffmpeg's decoder and FAAD2's
-/// give, from the first.
+/// ffmpeg's AAC LC of one channel and two, with short windows, TNS, M/S
+/// and intensity stereo, but without noise substitution, whose noise no
+/// two decoders make alike, decodes to the samples that ffmpeg's decoder
+/// and FAAD2's give, from the first.
 #[test]
 #[ignore = "needs ffmpeg and faad"]
-fn mono_streams_decode_as_ffmpeg_and_faad_decode_them() {
-    let dir = TempDir::new("mono");
-    let wav = dir.0.join("signal.wav");
-    write_signal(&wav, 1);
-    for bitrate in ["32k", "128k"] {
-        let aac = dir.0.join(format!("{bitrate}.aac"));
-        run(Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-i"])
-            .arg(&wav)
-            .args([
-                "-c:a", "aac", "-b:a", bitrate, "-aac_tns", "0", "-aac_pns", "0",
-            ])
-            .args(["-f", "adts"])
-            .arg(&aac));
-        let (samples, short) = decode(&aac);
-        assert!(short > 0, "{bitrate}: no short windows");
-        let ffmpeg = floats(&output(
-            Command::new("ffmpeg")
-                .args(["-v", "error", "-i"])
-                .arg(&aac)
-                .args(["-f", "f32le", "-"]),
-        ));
-        let faad = floats(&output(
-            Command::new("faad")
-                .args(["-q", "-w", "-f", "2", "-b", "4"])
-                .arg(&aac),
-        ));
-        for (name, reference) in [("ffmpeg", ffmpeg), ("FAAD2", faad)] {
-            if let Err(why) = agrees(&samples, &reference) {
-                panic!("{bitrate}, against {name}: {why}");
+fn ffmpeg_streams_decode_as_ffmpeg_and_faad_decode_them() {
+    let dir = TempDir::new("lc");
+    for channels in [1, 2] {
+        let wav = dir.0.join(format!("signal-{channels}.wav"));
+        write_signal(&wav, channels);
+        for bitrate in ["32k", "128k"] {
+            let name = format!("{channels} channels, {bitrate}");
+            let aac = dir.0.join(format!("{channels}-{bitrate}.aac"));
+            run(Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&wav)
+                .args(["-c:a", "aac", "-b:a", bitrate, "-aac_pns", "0"])
+                .args(["-f", "adts"])
+                .arg(&aac));
+            let (samples, tools) = decode(&aac);
+            assert!(tools.short > 0 && tools.tns > 0, "{name}: {tools:?}");
+            let stereo = tools.ms > 0 && tools.intensity > 0;
+            assert!(channels == 1 || stereo, "{name}: {tools:?}");
+            let ffmpeg = floats(&output(
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&aac)
+                    .args(["-f", "f32le", "-"]),
+            ));
+            let faad = floats(&output(
+                Command::new("faad")
+                    .args(["-q", "-w", "-f", "2", "-b", "4"])
+                    .arg(&aac),
+            ));
+            for (decoder, reference) in [("ffmpeg", ffmpeg), ("FAAD2", faad)] {
+                if let Err(why) = agrees(&samples, &reference) {
+                    panic!("{name}, against {decoder}: {why}; {tools:?}");
+                }
             }
         }
     }

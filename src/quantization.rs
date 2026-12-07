@@ -59,30 +59,14 @@ pub fn reconstruct(
     spec: &mut [f64; COEFFICIENTS],
 ) {
     spec.fill(0.0);
-    let info = &stream.info;
-    let swb_offset = info.swb_offsets(frequency);
-    let window_coefficients = COEFFICIENTS / info.num_windows();
-    let mut first_window = 0;
-    let groups = info.group_lengths().iter().zip(&stream.band_types);
-    for ((&group_length, band_types), scalefactors) in groups.zip(&stream.scalefactors) {
-        let group_length = usize::from(group_length);
-        for (sfb, band_type) in band_types[..info.max_sfb].iter().enumerate() {
-            if band_type.spectrum().is_none() {
-                continue;
-            }
-            let gain = scale_factor_gain(scalefactors[sfb]);
-            let band = usize::from(swb_offset[sfb])..usize::from(swb_offset[sfb + 1]);
-            for window in first_window..first_window + group_length {
-                let start = window * window_coefficients;
-                let lines = start + band.start..start + band.end;
-                for (x_rescal, &x_quant) in
-                    spec[lines.clone()].iter_mut().zip(&stream.spectrum[lines])
-                {
-                    *x_rescal = inverse_quantize(x_quant) * gain;
-                }
-            }
+    for (g, sfb, lines) in stream.info.window_bands(frequency) {
+        if stream.band_types[g][sfb].spectrum().is_none() {
+            continue;
         }
-        first_window += group_length;
+        let gain = scale_factor_gain(stream.scalefactors[g][sfb]);
+        for (x_rescal, &x_quant) in spec[lines.clone()].iter_mut().zip(&stream.spectrum[lines]) {
+            *x_rescal = inverse_quantize(x_quant) * gain;
+        }
     }
 }
 

@@ -506,10 +506,10 @@ struct Difference {
 }
 
 impl Difference {
-    fn of(output: &[f32], reference: &[f64]) -> Self {
+    fn of(output: &[f64], reference: &[f64]) -> Self {
         let (mut sum, mut max) = (0.0, 0.0f64);
         for (&x, &y) in output.iter().zip(reference) {
-            let d = f64::from(x) - y;
+            let d = x - y;
             sum += d * d;
             max = max.max(d.abs());
         }
@@ -528,15 +528,199 @@ impl Difference {
 }
 
 /// The samples of each channel of a decoder's output before the reference
-/// waveform of an MP4 sequence of AAC LC starts: two blocks.
-const REFERENCE_OFFSET: usize = 2 * aac_decoder::BLOCK_SAMPLES;
+/// waveforms of most MP4 sequences of AAC LC start: two blocks.
+const REFERENCES_LATE: usize = 2 * aac_decoder::BLOCK_SAMPLES;
+
+/// The reference waveform of the sequence `name`, of the configuration
+/// `config`: one file of all its channels, or one file of each, named by
+/// its speaker (`f00`, `fh01`, `s00`, `b00`, `l00`), in the order of the
+/// decoder's output.
+fn reference(annex: &Path, name: &str, config: &AudioSpecificConfig) -> Wav {
+    let dir = annex.join("referencesWav");
+    let whole = dir.join(format!("{name}.wav"));
+    if whole.exists() {
+        return read_wav(&whole);
+    }
+    // The variants of al22 share their references.
+    let base = match name.split_once("_chCfg") {
+        Some((setup, rest)) => format!("{setup}_{}", rest.rsplit('_').next().unwrap()),
+        None => name.to_owned(),
+    };
+    // The speakers of a program_config_element() are in the output front,
+    // side, back, then LFE, a pair of front heights among the front ones,
+    // after the others; those of a channel configuration in the order of
+    // its elements, which in configuration 14 (Table 1.23 of ISO/IEC
+    // 14496-3) put the front heights last.
+    let groups: &[&str] = match config.program_config() {
+        None if config.channel_configuration() == 14 => &["f", "s", "b", "l", "fh"],
+        _ => &["f", "fh", "s", "b", "l"],
+    };
+    let mut channels = Vec::new();
+    for group in groups {
+        for i in 0.. {
+            let path = dir.join(format!("{base}_{group}{i:02}.wav"));
+            // The front heights count from 1.
+            if !path.exists() {
+                if i == 0 {
+                    continue;
+                }
+                break;
+            }
+            let wav = read_wav(&path);
+            assert_eq!(wav.channels, 1, "{}", path.display());
+            channels.push(wav);
+        }
+    }
+    assert!(!channels.is_empty(), "{name}: no reference");
+    let len = channels.iter().map(|c| c.samples.len()).min().unwrap();
+    Wav {
+        channels: channels.len(),
+        sample_rate: channels[0].sample_rate,
+        samples: (0..len)
+            .flat_map(|n| channels.iter().map(move |c| c.samples[n]))
+            .collect(),
+    }
+}
+
+/// A complex value, for the analyses of PNS.
+#[derive(Clone, Copy, Default)]
+struct Complex {
+    re: f64,
+    im: f64,
+}
+
+/// The DFT of `x`, whose length is a power of two (radix 2, in place).
+fn dft(x: &mut [Complex]) {
+    let n = x.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            x.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = -2.0 * std::f64::consts::PI / len as f64;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (sin, cos) = (angle * k as f64).sin_cos();
+                let (a, b) = (x[start + k], x[start + k + len / 2]);
+                let t = Complex {
+                    re: b.re * cos - b.im * sin,
+                    im: b.re * sin + b.im * cos,
+                };
+                x[start + k] = Complex {
+                    re: a.re + t.re,
+                    im: a.im + t.im,
+                };
+                x[start + k + len / 2] = Complex {
+                    re: a.re - t.re,
+                    im: a.im - t.im,
+                };
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// The energies of `signal` in each scalefactor band of `swb_offset`, of
+/// each window of an `n`-point DFT, with a Hann window and an overlap of
+/// half (clause 7.1.2.2.4, PNS-1 and PNS-2): by band, then by window.
+fn band_energies(signal: &[f64], n: usize, swb_offset: &[u16]) -> Vec<Vec<f64>> {
+    let hann: Vec<f64> = (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos())
+        .collect();
+    let bands = swb_offset.len() - 1;
+    let mut energies = vec![Vec::new(); bands];
+    let mut x = vec![Complex::default(); n];
+    for start in (0..signal.len().saturating_sub(n - 1)).step_by(n / 2) {
+        for (x, (&s, &w)) in x.iter_mut().zip(signal[start..].iter().zip(&hann)) {
+            *x = Complex { re: s * w, im: 0.0 };
+        }
+        dft(&mut x);
+        for (sfb, energies) in energies.iter_mut().enumerate() {
+            let lines = usize::from(swb_offset[sfb])..usize::from(swb_offset[sfb + 1]);
+            energies.push(x[lines].iter().map(|x| x.re * x.re + x.im * x.im).sum());
+        }
+    }
+    energies
+}
+
+/// The mean and the standard deviation of `x`.
+fn mean_and_deviation(x: &[f64]) -> (f64, f64) {
+    let mean = x.iter().sum::<f64>() / x.len() as f64;
+    let variance = x.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / x.len() as f64;
+    (mean, variance.sqrt())
+}
+
+/// PNS-1, or PNS-2 at the short windows' DFT and bands (clause 7.1.2.2.4):
+/// in each scalefactor band, the ratio of the mean energies of `output` and
+/// `reference` within 0.4 dB, and of their standard deviations over time
+/// within 0.8 dB. Gives the largest of each, in dB, and whether both pass.
+fn spectral_pns(
+    output: &[f64],
+    reference: &[f64],
+    fs: SamplingFrequency,
+    short: bool,
+) -> (f64, f64, bool) {
+    let (n, swb_offset) = match short {
+        false => (2048, aac_decoder::internals::swb_offsets(fs, false)),
+        true => (256, aac_decoder::internals::swb_offsets(fs, true)),
+    };
+    let ours = band_energies(output, n, swb_offset);
+    let theirs = band_energies(reference, n, swb_offset);
+    let (mut means, mut deviations) = (0.0f64, 0.0f64);
+    for (ours, theirs) in ours.iter().zip(&theirs) {
+        let (our_mean, our_deviation) = mean_and_deviation(ours);
+        let (their_mean, their_deviation) = mean_and_deviation(theirs);
+        // Spec gap: the clause gives the ratios in dB without saying of
+        // what quantity; both are of energies, a power, and taken as 10
+        // log10 of the ratio.
+        means = means.max((10.0 * (our_mean / their_mean).log10()).abs());
+        deviations = deviations.max((10.0 * (our_deviation / their_deviation).log10()).abs());
+    }
+    (means, deviations, means <= 0.4 && deviations <= 0.8)
+}
+
+/// PNS-3 (clause 7.1.2.2.4): the energies of `output` and `reference` in
+/// blocks of 1024/16 samples from the first frame, whose ratio is within
+/// 5 dB in 91 % of the blocks and 10 dB in 99 %. Gives the fractions within
+/// each, and whether both pass.
+fn temporal_pns(output: &[f64], reference: &[f64]) -> (f64, f64, bool) {
+    let energy = |x: &[f64]| x.iter().map(|x| x * x).sum::<f64>();
+    let blocks: Vec<f64> = (output.chunks_exact(64).zip(reference.chunks_exact(64)))
+        .map(|(ours, theirs)| match (energy(ours), energy(theirs)) {
+            // Spec gap: the ratio of two silent blocks is taken as 1.
+            (0.0, 0.0) => 0.0,
+            (ours, theirs) => (10.0 * (ours / theirs).log10()).abs(),
+        })
+        .collect();
+    let within = |db: f64| blocks.iter().filter(|&&r| r <= db).count() as f64 / blocks.len() as f64;
+    let (five, ten) = (within(5.0), within(10.0));
+    (five, ten, five >= 0.91 && ten >= 0.99)
+}
+
+/// The test procedure that Table 26 names for an `al` sequence.
+fn procedure(name: &str) -> &'static str {
+    match &name[..4] {
+        "al18" => "PNS-1",
+        "al19" => "PNS-2/3",
+        _ => "RMS",
+    }
+}
 
 /// The MP4 sequences of AAC LC alone (`al<coreSetup>_<fs>`, Table 2) decode
-/// to their reference waveforms, as the test procedure of their Table 26
-/// names, "RMS" at 16 bits for `al00` (clause 7.4.2.2). Those with no test
-/// procedure are held to the same, as clause 7.4.2.3 recommends. Those of
-/// frames of 960 samples are skipped, and those that use a tool this
-/// version does not decode yet are pending; both are listed.
+/// to their reference waveforms, as the test procedures of Table 26 name:
+/// "RMS" at 16 bits for `al00` (clause 7.4.2.2), and those of PNS for
+/// `al18` and `al19`. Those with no test procedure are held to the RMS
+/// test, as clause 7.4.2.3 recommends. Those of frames of 960 samples are
+/// skipped and listed.
 #[test]
 #[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
 fn al_sequences_decode_to_their_reference_waveforms() {
@@ -556,61 +740,86 @@ fn al_sequences_decode_to_their_reference_waveforms() {
         let name = stem(&stream.file).to_owned();
         let config = match AudioSpecificConfig::parse(&stream.extradata) {
             Ok(config) => config,
-            Err(Error::Unsupported(Unsupported::FrameLength(960))) => {
-                return (name, Err("skipped: frames of 960 samples".to_owned()));
-            }
+            Err(Error::Unsupported(Unsupported::FrameLength(960))) => return (name, None),
             Err(e) => panic!("{name}: {e}"),
         };
         let mut decoder = Decoder::new(&config);
         let mut output = Vec::new();
         let mut channels = 0;
         for (i, packet) in packets(stream).iter().enumerate() {
-            match decoder.decode(packet) {
-                Ok(samples) => {
-                    channels = samples.channels();
-                    output.extend_from_slice(samples.interleaved());
-                }
-                Err(Error::Unsupported(Unsupported::Tool(tool))) => {
-                    return (name, Err(format!("pending: {tool}")));
-                }
-                Err(e) => panic!("{name}, packet {i}: {e}"),
-            }
+            let samples = decoder
+                .decode(packet)
+                .unwrap_or_else(|e| panic!("{name}, packet {i}: {e}"));
+            channels = samples.channels();
+            output.extend_from_slice(samples.interleaved());
         }
-        let reference = read_wav(&annex.join("referencesWav").join(format!("{name}.wav")));
+        let reference = reference(&annex, &name, &config);
         assert_eq!(reference.channels, channels, "{name}");
         assert_eq!(reference.sample_rate, config.sample_rate(), "{name}");
         // Spec gap: ISO/IEC 14496-26 does not say where in a decoder's
-        // output the reference waveform starts. It is taken to start two
-        // blocks in and end where the output does: of the offsets of up to
-        // four blocks, the one at which every sequence matches.
-        let output = &output[REFERENCE_OFFSET * channels..];
-        assert_eq!(reference.samples.len(), output.len(), "{name}");
-        (name, Ok(Difference::of(output, &reference.samples)))
+        // output the reference waveform starts. It is taken to end where
+        // the output does, which places its start at the output's, or two
+        // blocks in, as most of the references are made: with that, every
+        // sequence matches.
+        let offset = output.len() - reference.samples.len();
+        assert!(
+            [0, REFERENCES_LATE * channels].contains(&offset),
+            "{name}: {offset} samples of output before the reference"
+        );
+        let output = &output[offset..];
+        let output: Vec<f64> = output.iter().map(|&x| f64::from(x)).collect();
+        let fs = SamplingFrequency::for_rate(config.sample_rate());
+        let (report, pass) = match procedure(&name) {
+            "PNS-1" => {
+                let (means, deviations, pass) =
+                    spectral_pns(&output, &reference.samples, fs, false);
+                (
+                    format!("PNS-1: means {means:.3} dB, deviations {deviations:.3} dB"),
+                    pass,
+                )
+            }
+            "PNS-2/3" => {
+                let (means, deviations, pns2) = spectral_pns(&output, &reference.samples, fs, true);
+                let (five, ten, pns3) = temporal_pns(&output, &reference.samples);
+                let report = format!(
+                    "PNS-2: means {means:.3} dB, deviations {deviations:.3} dB; \
+                     PNS-3: {five:.4} within 5 dB, {ten:.4} within 10 dB"
+                );
+                (report, pns2 && pns3)
+            }
+            _ => {
+                // The references, of 24-bit integers, saturate at full
+                // scale, which the decoder's output may pass.
+                let top = 1.0 - 2f64.powi(-23);
+                let output: Vec<f64> = output.iter().map(|x| x.clamp(-1.0, top)).collect();
+                let difference = Difference::of(&output, &reference.samples);
+                (format!("{difference:?}"), difference.meets(16))
+            }
+        };
+        (name, Some((report, pass)))
     });
     let mut results = results;
     results.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut pending = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut skipped = Vec::new();
     let mut failed = Vec::new();
     let mut passed = Vec::new();
     for (name, result) in results {
         match result {
-            Ok(difference) => {
-                eprintln!("{name}: {difference:?}");
-                match difference.meets(16) {
+            Some((report, pass)) => {
+                eprintln!("{name}: {report}");
+                match pass {
                     true => passed.push(name),
                     false => failed.push(name),
                 }
             }
-            Err(why) => pending.entry(why).or_default().push(name),
+            None => skipped.push(name),
         }
     }
-    for (why, names) in &pending {
-        eprintln!("{why}: {} sequences: {names:?}", names.len());
-    }
-    eprintln!("passed: {} sequences: {passed:?}", passed.len());
+    eprintln!(
+        "skipped, of 960 samples a frame: {} sequences: {skipped:?}",
+        skipped.len()
+    );
+    eprintln!("passed: {} sequences", passed.len());
     assert!(failed.is_empty(), "failed: {failed:?}");
-    // al00, at each of the 12 sampling frequencies, of those whose test
-    // procedure is named.
-    assert_eq!(passed.iter().filter(|n| n.starts_with("al00")).count(), 12);
-    assert_eq!(passed.len(), 60);
+    assert_eq!(passed.len(), 180);
 }

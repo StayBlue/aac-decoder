@@ -7,6 +7,8 @@
 //! 21), with the perceptual noise substitution of ISO/IEC 14496-3 (Table
 //! 4.55).
 
+use std::ops::Range;
+
 use crate::Error;
 use crate::bitstream::BitReader;
 use crate::huffman::{self, SpectrumCodebook};
@@ -56,7 +58,7 @@ pub enum WindowShape {
 
 /// An `ics_info()`: the windows of a channel, and the scalefactor bands it
 /// codes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IcsInfo {
     pub window_sequence: WindowSequence,
     pub window_shape: WindowShape,
@@ -66,6 +68,19 @@ pub struct IcsInfo {
     /// `window_group_length[g]` of each group, `num_window_groups` of them.
     group_lengths: [u8; MAX_WINDOWS],
     num_window_groups: usize,
+}
+
+impl Default for IcsInfo {
+    /// An `ONLY_LONG_SEQUENCE` of the sine window, coding no band.
+    fn default() -> Self {
+        Self {
+            window_sequence: WindowSequence::OnlyLong,
+            window_shape: WindowShape::Sine,
+            max_sfb: 0,
+            group_lengths: [1, 0, 0, 0, 0, 0, 0, 0],
+            num_window_groups: 1,
+        }
+    }
 }
 
 impl IcsInfo {
@@ -89,9 +104,7 @@ impl IcsInfo {
         let mut info = Self {
             window_sequence,
             window_shape,
-            max_sfb: 0,
-            group_lengths: [1, 0, 0, 0, 0, 0, 0, 0],
-            num_window_groups: 1,
+            ..Self::default()
         };
         if window_sequence == WindowSequence::EightShort {
             info.max_sfb = r.read(4)? as usize;
@@ -148,8 +161,30 @@ impl IcsInfo {
         swb_offsets(frequency, self.is_short())
     }
 
+    /// Each scalefactor band below `max_sfb` of each window, at the bands
+    /// of `frequency`: its window group `g`, its band `sfb`, and its lines
+    /// among the coefficients of all the windows, in window order.
+    pub fn window_bands(
+        &self,
+        frequency: SamplingFrequency,
+    ) -> impl Iterator<Item = (usize, usize, Range<usize>)> + use<> {
+        let swb_offset = self.swb_offsets(frequency);
+        let window_coefficients = self.window_coefficients();
+        let (max_sfb, lengths) = (self.max_sfb, self.group_lengths);
+        (0..self.num_window_groups).flat_map(move |g| {
+            let first: usize = lengths[..g].iter().map(|&l| usize::from(l)).sum();
+            (first..first + usize::from(lengths[g])).flat_map(move |window| {
+                let start = window * window_coefficients;
+                (0..max_sfb).map(move |sfb| {
+                    let band = usize::from(swb_offset[sfb])..usize::from(swb_offset[sfb + 1]);
+                    (g, sfb, start + band.start..start + band.end)
+                })
+            })
+        })
+    }
+
     /// The coefficients of each window: 1024 or 128.
-    fn window_coefficients(&self) -> usize {
+    pub fn window_coefficients(&self) -> usize {
         if self.is_short() {
             SHORT_COEFFICIENTS
         } else {
@@ -163,7 +198,7 @@ impl IcsInfo {
 /// 14496-3, clause 4.6.13.3), or `INTENSITY_HCB2` or `INTENSITY_HCB`
 /// (clause 12.2.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Codebook(u8);
+pub struct Codebook(pub(crate) u8);
 
 impl Codebook {
     /// `ZERO_HCB`: the band's coefficients are zero.

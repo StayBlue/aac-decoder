@@ -15,8 +15,8 @@ evidence, references and test streams were taken with.
 
 ## Decoders as references
 
-- ffmpeg n9.1 and FAAD2 2.11.4: the samples of AAC LC in one channel, in
-  `tests/encoders.rs`.
+- ffmpeg n9.1 and FAAD2 2.11.4: the samples of AAC LC in one channel and
+  two, with TNS, M/S and intensity stereo, in `tests/encoders.rs`.
 
 ## Encoders of test streams
 
