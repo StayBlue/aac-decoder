@@ -38,6 +38,9 @@ pub enum Unsupported {
     FrameLength(u16),
     /// AAC LC that depends on a core coder.
     CoreCoder,
+    /// A tool of AAC LC that this version of the decoder does not decode
+    /// yet, by the syntax that uses it.
+    Tool(&'static str),
 }
 
 impl Error {
@@ -71,6 +74,7 @@ impl fmt::Display for Unsupported {
             Self::ObjectType(object_type) => write!(f, "audio object type {object_type}"),
             Self::FrameLength(samples) => write!(f, "frames of {samples} samples"),
             Self::CoreCoder => f.write_str("AAC that depends on a core coder"),
+            Self::Tool(syntax) => write!(f, "{syntax}, which this version does not decode yet"),
         }
     }
 }

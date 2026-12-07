@@ -34,3 +34,10 @@ path = "fuzz_targets/raw_data_block.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decoder"
+path = "fuzz_targets/decoder.rs"
+test = false
+doc = false
+bench = false

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 //! Reads the test sequences of ISO/IEC 14496-26:2024, from its electronic
-//! annex, which is not distributed with the crate: set
-//! `AAC_CONFORMANCE_DIR` to the directory that holds its `compressedAdts`
-//! and `compressedMp4`, and run `cargo test -- --ignored`. The
+//! annex, which is not distributed with the crate, and decodes them to its
+//! reference waveforms: set `AAC_CONFORMANCE_DIR` to the directory that
+//! holds its `compressedAdts`, `compressedMp4` and `referencesWav`, and run
+//! `cargo test --release -- --ignored`. The
 //! `AudioSpecificConfig()` of each MP4 file is taken from the output of
 //! `ffprobe -show_streams -show_data`, which must be on the path.
 //!
@@ -17,7 +18,7 @@ use std::process::Command;
 
 use aac_decoder::adts::{self, Frame, RawDataBlocks};
 use aac_decoder::internals::{Config, RawDataBlock, SamplingFrequency, adts_blocks};
-use aac_decoder::{AudioSpecificConfig, Error, Ps, Sbr, Unsupported};
+use aac_decoder::{AudioSpecificConfig, Decoder, Error, Ps, Sbr, Unsupported};
 
 fn annex() -> PathBuf {
     let dir = std::env::var_os("AAC_CONFORMANCE_DIR")
@@ -412,4 +413,204 @@ fn raw_data_blocks_of_mp4_sequences() {
     // `Abv3`.
     let lc = results.iter().filter(|r| r.0.starts_with("al")).count();
     assert_eq!((lc, results.len() - lc), (269, 91));
+}
+
+/// A reference waveform: its channels, sampling frequency, and samples,
+/// interleaved, at full scale 1.0.
+struct Wav {
+    channels: usize,
+    sample_rate: u32,
+    samples: Vec<f64>,
+}
+
+/// Reads the WAV file at `path`, of integer PCM samples of 16 to 32 bits.
+fn read_wav(path: &Path) -> Wav {
+    let data = std::fs::read(path).unwrap();
+    assert!(
+        &data[..4] == b"RIFF" && &data[8..12] == b"WAVE",
+        "{}",
+        path.display()
+    );
+    let u16_at = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let (mut channels, mut sample_rate, mut bits) = (0, 0, 0);
+    let mut at = 12;
+    while at + 8 <= data.len() {
+        let len = u32_at(at + 4) as usize;
+        let body = at + 8;
+        match &data[at..at + 4] {
+            b"fmt " => {
+                // WAVE_FORMAT_PCM, or WAVE_FORMAT_EXTENSIBLE.
+                assert!(matches!(u16_at(body), 1 | 0xfffe), "{}", path.display());
+                channels = usize::from(u16_at(body + 2));
+                sample_rate = u32_at(body + 4);
+                bits = usize::from(u16_at(body + 14));
+            }
+            b"data" => {
+                let bytes = bits / 8;
+                let end = (body + len).min(data.len());
+                let scale = 2f64.powi(bits as i32 - 1);
+                let samples = (data[body..end].chunks_exact(bytes))
+                    .map(|s| {
+                        // Sign-extend from the top byte.
+                        let mut word = [0u8; 4];
+                        word[4 - bytes..].copy_from_slice(s);
+                        f64::from(i32::from_le_bytes(word) >> (32 - bits)) / scale
+                    })
+                    .collect();
+                return Wav {
+                    channels,
+                    sample_rate,
+                    samples,
+                };
+            }
+            _ => {}
+        }
+        at = body + len + len % 2;
+    }
+    panic!("{}: no data chunk", path.display());
+}
+
+/// `f` of each of `items`, on several threads at once, in no order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    while let Some(item) =
+                        items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        results.push(f(item));
+                    }
+                    results
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    })
+}
+
+/// How a decoder's output differs from a reference waveform: the RMS of the
+/// difference and its largest magnitude, at full scale 1.0 (clause
+/// 7.1.2.2.1).
+#[derive(Debug)]
+struct Difference {
+    rms: f64,
+    max: f64,
+}
+
+impl Difference {
+    fn of(output: &[f32], reference: &[f64]) -> Self {
+        let (mut sum, mut max) = (0.0, 0.0f64);
+        for (&x, &y) in output.iter().zip(reference) {
+            let d = f64::from(x) - y;
+            sum += d * d;
+            max = max.max(d.abs());
+        }
+        Self {
+            rms: (sum / reference.len() as f64).sqrt(),
+            max,
+        }
+    }
+
+    /// Whether it meets the "RMS/LSB Measurement" at an accuracy of `k`
+    /// bits: an RMS below `2^-(K-1) / sqrt(12)`, and a magnitude of at most
+    /// `2^-(K-2)` (clause 7.1.2.2.1).
+    fn meets(&self, k: i32) -> bool {
+        self.rms < 2f64.powi(-(k - 1)) / 12f64.sqrt() && self.max <= 2f64.powi(-(k - 2))
+    }
+}
+
+/// The samples of each channel of a decoder's output before the reference
+/// waveform of an MP4 sequence of AAC LC starts: two blocks.
+const REFERENCE_OFFSET: usize = 2 * aac_decoder::BLOCK_SAMPLES;
+
+/// The MP4 sequences of AAC LC alone (`al<coreSetup>_<fs>`, Table 2) decode
+/// to their reference waveforms, as the test procedure of their Table 26
+/// names, "RMS" at 16 bits for `al00` (clause 7.4.2.2). Those with no test
+/// procedure are held to the same, as clause 7.4.2.3 recommends. Those of
+/// frames of 960 samples are skipped, and those that use a tool this
+/// version does not decode yet are pending; both are listed.
+#[test]
+#[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
+fn al_sequences_decode_to_their_reference_waveforms() {
+    let annex = annex();
+    let files: Vec<PathBuf> = files(&annex.join("compressedMp4"), "mp4")
+        .into_iter()
+        .filter(|f| {
+            let name = stem(f);
+            // Not al960, of frames of 960 samples.
+            name.starts_with("al")
+                && name.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+                && !name.starts_with("al960")
+        })
+        .collect();
+    let streams = probe(&files);
+    let results = in_parallel(&streams, |stream| {
+        let name = stem(&stream.file).to_owned();
+        let config = match AudioSpecificConfig::parse(&stream.extradata) {
+            Ok(config) => config,
+            Err(Error::Unsupported(Unsupported::FrameLength(960))) => {
+                return (name, Err("skipped: frames of 960 samples".to_owned()));
+            }
+            Err(e) => panic!("{name}: {e}"),
+        };
+        let mut decoder = Decoder::new(&config);
+        let mut output = Vec::new();
+        let mut channels = 0;
+        for (i, packet) in packets(stream).iter().enumerate() {
+            match decoder.decode(packet) {
+                Ok(samples) => {
+                    channels = samples.channels();
+                    output.extend_from_slice(samples.interleaved());
+                }
+                Err(Error::Unsupported(Unsupported::Tool(tool))) => {
+                    return (name, Err(format!("pending: {tool}")));
+                }
+                Err(e) => panic!("{name}, packet {i}: {e}"),
+            }
+        }
+        let reference = read_wav(&annex.join("referencesWav").join(format!("{name}.wav")));
+        assert_eq!(reference.channels, channels, "{name}");
+        assert_eq!(reference.sample_rate, config.sample_rate(), "{name}");
+        // Spec gap: ISO/IEC 14496-26 does not say where in a decoder's
+        // output the reference waveform starts. It is taken to start two
+        // blocks in and end where the output does: of the offsets of up to
+        // four blocks, the one at which every sequence matches.
+        let output = &output[REFERENCE_OFFSET * channels..];
+        assert_eq!(reference.samples.len(), output.len(), "{name}");
+        (name, Ok(Difference::of(output, &reference.samples)))
+    });
+    let mut results = results;
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut pending = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut failed = Vec::new();
+    let mut passed = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(difference) => {
+                eprintln!("{name}: {difference:?}");
+                match difference.meets(16) {
+                    true => passed.push(name),
+                    false => failed.push(name),
+                }
+            }
+            Err(why) => pending.entry(why).or_default().push(name),
+        }
+    }
+    for (why, names) in &pending {
+        eprintln!("{why}: {} sequences: {names:?}", names.len());
+    }
+    eprintln!("passed: {} sequences: {passed:?}", passed.len());
+    assert!(failed.is_empty(), "failed: {failed:?}");
+    // al00, at each of the 12 sampling frequencies, of those whose test
+    // procedure is named.
+    assert_eq!(passed.iter().filter(|n| n.starts_with("al00")).count(), 12);
+    assert_eq!(passed.len(), 60);
 }

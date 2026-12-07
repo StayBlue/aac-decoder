@@ -3,14 +3,17 @@
 
 //! Reads streams that encoders, run as separate programs, make of a test
 //! signal: ffmpeg's native AAC encoder for AAC LC, and `fdkaac` for HE-AAC
-//! and HE-AAC v2, with CRCs. Both must be on the path; run
-//! `cargo test -- --ignored`. `EVIDENCE.md` gives the versions used.
+//! and HE-AAC v2, with CRCs. Decodes those it can, and compares the samples
+//! with those that ffmpeg's decoder and FAAD2's, run as separate programs,
+//! give. All of them must be on the path; run `cargo test -- --ignored`.
+//! `EVIDENCE.md` gives the versions used.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use aac_decoder::Decoder;
 use aac_decoder::adts::{Frame, RawDataBlocks};
-use aac_decoder::internals::{Codebook, Element, adts_blocks};
+use aac_decoder::internals::{Codebook, Element, WindowSequence, adts_blocks};
 
 const RATE: u32 = 44_100;
 
@@ -35,6 +38,11 @@ impl Drop for TempDir {
 /// between the channels, noise, and clicks, for the encoders to use M/S,
 /// intensity stereo, noise substitution, TNS and short windows.
 fn test_signal(path: &Path) {
+    write_signal(path, 2);
+}
+
+/// The test signal of [`test_signal`], of its first `channels` channels.
+fn write_signal(path: &Path, channels: u16) {
     let samples = 6 * RATE as usize;
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut noise = move || {
@@ -55,7 +63,7 @@ fn test_signal(path: &Path) {
         };
         let left = 0.3 * tone(440.0) + 0.2 * tone(5_000.0) + 0.15 * n + click;
         let right = 0.3 * tone(440.0) + 0.1 * tone(7_000.0) + 0.12 * n + 0.05 * noise();
-        for x in [left, right] {
+        for x in [left, right].into_iter().take(usize::from(channels)) {
             let x = (x.clamp(-1.0, 1.0) * 32_000.0) as i16;
             pcm.extend(x.to_le_bytes());
         }
@@ -66,10 +74,10 @@ fn test_signal(path: &Path) {
     wav.extend(b"WAVEfmt ");
     wav.extend(16u32.to_le_bytes());
     wav.extend(1u16.to_le_bytes()); // PCM
-    wav.extend(2u16.to_le_bytes()); // channels
+    wav.extend(channels.to_le_bytes());
     wav.extend(RATE.to_le_bytes());
-    wav.extend((4 * RATE).to_le_bytes()); // bytes per second
-    wav.extend(4u16.to_le_bytes()); // bytes per frame
+    wav.extend((2 * u32::from(channels) * RATE).to_le_bytes()); // bytes per second
+    wav.extend((2 * channels).to_le_bytes()); // bytes per frame
     wav.extend(16u16.to_le_bytes()); // bits per sample
     wav.extend(b"data");
     wav.extend((pcm.len() as u32).to_le_bytes());
@@ -171,5 +179,110 @@ fn fdkaac_streams_with_crcs_are_read() {
         assert_eq!(seen.protected, seen.frames, "{profile}");
         assert_eq!(seen.sbr, seen.frames, "{profile}");
         assert_eq!(seen.pairs == seen.frames, pairs, "{profile}");
+    }
+}
+
+/// The standard output of `command`, which must succeed.
+fn output(command: &mut Command) -> Vec<u8> {
+    let output = command.output().expect("the program runs");
+    assert!(output.status.success(), "{command:?}: {output:?}");
+    output.stdout
+}
+
+/// 32-bit float samples, little-endian.
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    (bytes.chunks_exact(4))
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+/// Decodes the ADTS stream at `path` with this decoder: its samples,
+/// interleaved, and how many of its window sequences were of eight short
+/// windows.
+fn decode(path: &Path) -> (Vec<f32>, usize) {
+    let data = std::fs::read(path).unwrap();
+    let mut rest = data.as_slice();
+    let mut decoder = None;
+    let (mut samples, mut short) = (Vec::new(), 0);
+    while !rest.is_empty() {
+        let frame = Frame::parse(rest).unwrap();
+        for block in adts_blocks(&frame).unwrap() {
+            for element in &block.elements {
+                if let Element::Single { channel, .. } = element {
+                    short +=
+                        usize::from(channel.info.window_sequence == WindowSequence::EightShort);
+                }
+            }
+        }
+        let decoder = decoder.get_or_insert_with(|| Decoder::from_adts(frame.header()));
+        samples.extend_from_slice(decoder.decode_adts(&frame).unwrap().interleaved());
+        rest = &rest[frame.header().frame_length()..];
+    }
+    (samples, short)
+}
+
+/// Whether `samples` are within `2^-(K-1) / sqrt(12)` RMS of `reference`,
+/// and within `2^-(K-2)` of it everywhere, for an accuracy of `K` = 20
+/// bits: the measurement of ISO/IEC 14496-26 (clause 7.1.2.2.1), at an
+/// accuracy above the 16 bits it asks of conformance.
+fn agrees(samples: &[f32], reference: &[f32]) -> Result<(), String> {
+    const K: i32 = 20;
+    if samples.len() != reference.len() {
+        return Err(format!(
+            "{} samples against {}",
+            samples.len(),
+            reference.len()
+        ));
+    }
+    let (mut sum, mut max) = (0.0, 0.0f64);
+    for (&x, &y) in samples.iter().zip(reference) {
+        let d = f64::from(x) - f64::from(y);
+        sum += d * d;
+        max = max.max(d.abs());
+    }
+    let rms = (sum / samples.len() as f64).sqrt();
+    match rms < 2f64.powi(-(K - 1)) / 12f64.sqrt() && max <= 2f64.powi(-(K - 2)) {
+        true => Ok(()),
+        false => Err(format!("RMS {rms:e}, largest {max:e}")),
+    }
+}
+
+/// ffmpeg's AAC LC of one channel, without the tools this version does not
+/// decode yet, decodes to the samples that ffmpeg's decoder and FAAD2's
+/// give, from the first.
+#[test]
+#[ignore = "needs ffmpeg and faad"]
+fn mono_streams_decode_as_ffmpeg_and_faad_decode_them() {
+    let dir = TempDir::new("mono");
+    let wav = dir.0.join("signal.wav");
+    write_signal(&wav, 1);
+    for bitrate in ["32k", "128k"] {
+        let aac = dir.0.join(format!("{bitrate}.aac"));
+        run(Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .args([
+                "-c:a", "aac", "-b:a", bitrate, "-aac_tns", "0", "-aac_pns", "0",
+            ])
+            .args(["-f", "adts"])
+            .arg(&aac));
+        let (samples, short) = decode(&aac);
+        assert!(short > 0, "{bitrate}: no short windows");
+        let ffmpeg = floats(&output(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&aac)
+                .args(["-f", "f32le", "-"]),
+        ));
+        let faad = floats(&output(
+            Command::new("faad")
+                .args(["-q", "-w", "-f", "2", "-b", "4"])
+                .arg(&aac),
+        ));
+        for (name, reference) in [("ffmpeg", ffmpeg), ("FAAD2", faad)] {
+            if let Err(why) = agrees(&samples, &reference) {
+                panic!("{bitrate}, against {name}: {why}");
+            }
+        }
     }
 }

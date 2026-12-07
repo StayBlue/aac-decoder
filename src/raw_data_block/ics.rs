@@ -531,7 +531,7 @@ impl ChannelStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::program_config::tests::bytes;
 
@@ -696,7 +696,7 @@ mod tests {
 
     /// The codeword of the pair (y, z) in codebook 6 (Table A.7), as
     /// digits: the shortest string of bits that decodes to it.
-    fn book6(y: i32, z: i32) -> String {
+    pub fn book6(y: i32, z: i32) -> String {
         let codebook = huffman::spectrum(6).unwrap();
         for len in 1..=16 {
             for bits in 0..1u32 << len {
