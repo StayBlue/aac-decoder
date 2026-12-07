@@ -68,6 +68,7 @@ mod quantization;
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod raw_data_block;
 mod sampling_frequency;
+mod sbr;
 mod scalefactor_bands;
 mod stereo;
 mod tns;

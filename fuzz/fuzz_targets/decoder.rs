@@ -4,7 +4,8 @@
 //! Decodes `raw_data_block()`s from any data: its first byte chooses the
 //! `AudioSpecificConfig()` of AAC LC they are decoded with, its sampling
 //! frequency and channel configuration, and the rest are blocks, each after
-//! two bytes of its length, big-endian.
+//! two bytes of its length, big-endian. The configuration does not say
+//! whether the stream carries SBR, so the first block decides it.
 
 #![no_main]
 
@@ -28,7 +29,12 @@ fuzz_target!(|data: &[u8]| {
         rest = after;
         if let Ok(samples) = decoder.decode(block) {
             assert_eq!(samples.channels(), config.channels());
-            assert_eq!(samples.len(), BLOCK_SAMPLES);
+            // SBR doubles the sampling frequency, and the samples, or keeps
+            // both.
+            let rate = samples.sample_rate();
+            assert!(rate == config.sample_rate() || rate == 2 * config.sample_rate());
+            let factor = (rate / config.sample_rate()) as usize;
+            assert_eq!(samples.len(), factor * BLOCK_SAMPLES);
             assert!(samples.interleaved().iter().all(|x| x.is_finite()));
         }
     }

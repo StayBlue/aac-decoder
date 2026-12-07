@@ -17,10 +17,12 @@ evidence, references and test streams were taken with.
 
 - ffmpeg n9.1 and FAAD2 2.11.4: the samples of AAC LC in one channel and
   two, with TNS, M/S and intensity stereo, in `tests/encoders.rs`.
+- ffmpeg n9.1: the samples of HE-AAC in one channel and two, in
+  `tests/encoders.rs`.
 
 ## Encoders of test streams
 
 - ffmpeg n9.1, its native AAC encoder (`-c:a aac`): AAC LC, in one channel
   and two, in `tests/encoders.rs`.
-- fdkaac 1.0.9, with libfdk-aac 3.0.0: HE-AAC and HE-AAC v2 with CRCs, in
+- fdkaac 1.0.9, with libfdk-aac 3.0.0: HE-AAC and HE-AAC v2, in
   `tests/encoders.rs`.

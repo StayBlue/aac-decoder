@@ -30,7 +30,8 @@ fuzz_target!(|data: &[u8]| {
                 let decoder = decoder.get_or_insert_with(|| Decoder::from_adts(frame.header()));
                 if let Ok(samples) = decoder.decode_adts(&frame) {
                     let blocks = frame.header().raw_data_blocks();
-                    assert!(samples.len() <= blocks * BLOCK_SAMPLES);
+                    // Twice as many with SBR.
+                    assert!(samples.len() <= blocks * 2 * BLOCK_SAMPLES);
                     assert_eq!(
                         samples.interleaved().len(),
                         samples.channels() * samples.len()

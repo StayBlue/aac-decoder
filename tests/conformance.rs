@@ -536,7 +536,11 @@ const REFERENCES_LATE: usize = 2 * aac_decoder::BLOCK_SAMPLES;
 /// its speaker (`f00`, `fh01`, `s00`, `b00`, `l00`), in the order of the
 /// decoder's output.
 fn reference(annex: &Path, name: &str, config: &AudioSpecificConfig) -> Wav {
-    let dir = annex.join("referencesWav");
+    reference_in(&annex.join("referencesWav"), name, config)
+}
+
+/// The reference waveform `name` in `dir`, as [`reference`] finds it.
+fn reference_in(dir: &Path, name: &str, config: &AudioSpecificConfig) -> Wav {
     let whole = dir.join(format!("{name}.wav"));
     if whole.exists() {
         return read_wav(&whole);
@@ -822,4 +826,115 @@ fn al_sequences_decode_to_their_reference_waveforms() {
     eprintln!("passed: {} sequences", passed.len());
     assert!(failed.is_empty(), "failed: {failed:?}");
     assert_eq!(passed.len(), 180);
+}
+
+/// The limits of Table 92 on the largest difference and the RMS of the
+/// difference from the reference, in units of 16-bit PCM samples (clause
+/// 7.17.2.2), of the SBR sequences of `tool`; those with none are held to
+/// the tightest, of `qmf`.
+fn sbr_limits(tool: &str) -> (f64, f64) {
+    match tool {
+        "e" => (90.0, 2.0),
+        "gh" => (51.0, 1.5),
+        "i" => (36.0, 3.4),
+        "s" => (120.0, 1.9),
+        _ => (5.0, 1.4),
+    }
+}
+
+/// The MP4 sequences of SBR (`al_sbr_<tool>_<fs>_<nchan>`, Table 92)
+/// decode to the reference waveforms of the high quality SBR tool
+/// (`al_sbr_hq_*`, or `al_sbr_gen_*`), within the limits of Table 92, or
+/// within those of `qmf`, the tightest, where it gives none. Those of tools
+/// the decoder does not decode, or without a reference, are skipped and
+/// listed.
+//
+// The procedure of clause 7.17.2.2 compares the output with that of an
+// internal reference SBR decoder, which this test does not have; the
+// reference waveforms, "for reference only", stand in for it.
+#[test]
+#[ignore = "needs the test sequences and reference waveforms of ISO/IEC 14496-26, and ffprobe"]
+fn sbr_sequences_decode_to_their_reference_waveforms() {
+    let annex = annex();
+    let mut skipped = Vec::new();
+    let files: Vec<PathBuf> = files(&annex.join("compressedMp4"), "mp4")
+        .into_iter()
+        .filter(|f| {
+            let name = stem(f);
+            if !name.starts_with("al_sbr") {
+                return false;
+            }
+            // Parametric stereo, not yet decoded, and enhanced SBR, of no
+            // reference waveforms.
+            if name.starts_with("al_sbr_ps") || name.starts_with("al_sbr_esbr") {
+                skipped.push(name.to_owned());
+                return false;
+            }
+            true
+        })
+        .collect();
+    let streams = probe(&files);
+    let results = in_parallel(&streams, |stream| {
+        let name = stem(&stream.file).to_owned();
+        let config =
+            AudioSpecificConfig::parse(&stream.extradata).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut decoder = Decoder::new(&config);
+        let mut output = Vec::new();
+        let (mut channels, mut sample_rate) = (0, 0);
+        for (i, packet) in packets(stream).iter().enumerate() {
+            let samples = decoder
+                .decode(packet)
+                .unwrap_or_else(|e| panic!("{name}, packet {i}: {e}"));
+            (channels, sample_rate) = (samples.channels(), samples.sample_rate());
+            output.extend_from_slice(samples.interleaved());
+        }
+        let reference = match name.strip_prefix("al_sbr_gen_") {
+            // The variants of a program_config_element() share the
+            // references of their channel configuration.
+            Some(_) => reference(&annex, &name.replace("TopPCE", "Top"), &config),
+            None => reference_in(
+                &annex.join("referencesWav/add-opt"),
+                &name.replacen("al_sbr_", "al_sbr_hq_", 1),
+                &config,
+            ),
+        };
+        let expected = sbr_name(&name);
+        assert_eq!(
+            (reference.channels, reference.sample_rate),
+            (channels, sample_rate),
+            "{name}"
+        );
+        assert_eq!(sample_rate, expected.output, "{name}");
+        // The references start with the output.
+        assert_eq!(output.len(), reference.samples.len(), "{name}");
+        // The references, of 24-bit integers, saturate at full scale, which
+        // the decoder's output may pass.
+        let top = 1.0 - 2f64.powi(-23);
+        let output: Vec<f64> = (output.iter())
+            .map(|&x| f64::from(x).clamp(-1.0, top))
+            .collect();
+        let difference = Difference::of(&output, &reference.samples);
+        let (max, rms) = (difference.max * 32768.0, difference.rms * 32768.0);
+        let tool = name.split('_').nth(2).unwrap();
+        let (max_limit, rms_limit) = sbr_limits(tool);
+        let pass = max <= max_limit && rms <= rms_limit;
+        (name, format!("maxDiff {max:.3}, RMS {rms:.4}"), pass)
+    });
+    let mut results = results;
+    results.sort();
+    let mut failed = Vec::new();
+    for (name, report, pass) in &results {
+        eprintln!("{name}: {report}");
+        if !pass {
+            failed.push(name);
+        }
+    }
+    skipped.sort();
+    eprintln!(
+        "skipped, of parametric stereo or enhanced SBR: {} sequences: {skipped:?}",
+        skipped.len()
+    );
+    eprintln!("passed: {} sequences", results.len() - failed.len());
+    assert!(failed.is_empty(), "failed: {failed:?}");
+    assert_eq!(results.len(), 69);
 }

@@ -11,7 +11,8 @@ use crate::noise::Noise;
 use crate::raw_data_block::ics::{COEFFICIENTS, ChannelStream};
 use crate::raw_data_block::{Config, CouplingChannel, Element, RawDataBlock, adts_blocks};
 use crate::sampling_frequency::SamplingFrequency;
-use crate::{AudioSpecificConfig, Error, quantization, stereo, tns};
+use crate::sbr::{self, CORE_SAMPLES};
+use crate::{AudioSpecificConfig, Error, Sbr, quantization, stereo, tns};
 
 /// The samples of a channel's full scale.
 //
@@ -29,14 +30,22 @@ const FULL_SCALE: f64 = 32_768.0;
 /// itself puts the next out of range.
 const LIMIT: f64 = f32::MAX as f64 / 2.0 * FULL_SCALE;
 
-/// The samples of each channel in a `raw_data_block()`.
+/// The samples of each channel in a `raw_data_block()` of AAC LC alone.
+/// One of SBR at twice its core's sampling frequency gives twice as many.
 pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 
 /// A decoder of one stream of AAC.
 ///
 /// It decodes the stream's `raw_data_block()`s in order, each into
-/// [`BLOCK_SAMPLES`] samples of each channel, and keeps from each what the
-/// next one overlaps.
+/// [`BLOCK_SAMPLES`] samples of each channel, or twice as many where SBR
+/// doubles the sampling frequency, and keeps from each what the next one
+/// overlaps.
+///
+/// Where the [`AudioSpecificConfig`] does not say whether the stream
+/// carries SBR, as in ADTS, the first `raw_data_block()` decoded says it:
+/// if it carries SBR, the stream's output is at twice the sampling
+/// frequency of its AAC LC, unless that is above 48 kHz, when the SBR
+/// keeps it.
 ///
 /// The samples of the first block overlap silence, as no window sequence
 /// comes before it. The caller removes the samples that the container says
@@ -72,8 +81,29 @@ pub struct Decoder {
     couplings: Vec<(u8, Filterbank)>,
     /// The generator of perceptual noise substitution's noise.
     noise: Noise,
+    /// Whether the stream carries SBR.
+    sbr: SbrMode,
+    /// The SBR decoder of each element of the layout, at its first
+    /// channel.
+    sbr_elements: Vec<Option<sbr::Element>>,
+    /// The SBR decoder of each independently switched coupling channel, by
+    /// its `element_instance_tag`.
+    sbr_couplings: Vec<(u8, sbr::Element)>,
     /// The samples of the last block or frame, interleaved.
     output: Vec<f32>,
+}
+
+/// Whether a stream carries SBR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SbrMode {
+    /// Its first block will tell.
+    Implicit,
+    Off,
+    /// It does, and its output is at twice the sampling frequency of its
+    /// AAC LC, or at that frequency where `downsampled`.
+    On {
+        downsampled: bool,
+    },
 }
 
 /// What an ADTS header says of the stream.
@@ -140,7 +170,18 @@ impl Decoder {
             None => Layout::configuration(u32::from(config.channel_configuration()))
                 .unwrap_or(Layout::Order(Vec::new())),
         };
-        Self::with(
+        let sbr = match config.sbr() {
+            Sbr::Unsignalled => SbrMode::Implicit,
+            Sbr::Absent => SbrMode::Off,
+            // Spec reading: an extensionSamplingFrequency that is the
+            // core's is that of the downsampled SBR tool (ISO/IEC 14496-3,
+            // Table 1.11, note a); any other is taken as twice the core's,
+            // the only other that SBR gives.
+            Sbr::Present { sample_rate } => SbrMode::On {
+                downsampled: sample_rate == config.sample_rate(),
+            },
+        };
+        let mut decoder = Self::with(
             Config {
                 frequency: SamplingFrequency::for_rate(config.sample_rate()),
                 mpeg4: true,
@@ -149,7 +190,9 @@ impl Decoder {
             Some(layout),
             false,
             None,
-        )
+        );
+        decoder.sbr = sbr;
+        decoder
     }
 
     /// A decoder of the stream of ADTS frames whose first frame has the
@@ -194,6 +237,9 @@ impl Decoder {
             filterbanks: vec![Filterbank::default(); channels],
             couplings: Vec::new(),
             noise: Noise::default(),
+            sbr: SbrMode::Implicit,
+            sbr_elements: vec![None; channels],
+            sbr_couplings: Vec::new(),
             output: Vec::new(),
         }
     }
@@ -288,12 +334,15 @@ impl Decoder {
         if channels == 0 {
             return Err(Error::invalid("a raw_data_block() without channels"));
         }
-        // What decoding changes, to restore if the samples go out of range.
+        // What decoding changes, to restore if it fails.
         let before = (
             self.layout.clone(),
             self.filterbanks.clone(),
             self.couplings.clone(),
             self.noise.clone(),
+            self.sbr,
+            self.sbr_elements.clone(),
+            self.sbr_couplings.clone(),
         );
         if self.layout.as_ref() != Some(&layout) {
             // "At any time when a given PCE ... defines a new (as opposed to
@@ -302,32 +351,83 @@ impl Decoder {
             // anew.
             self.filterbanks = vec![Filterbank::default(); channels];
             self.couplings.clear();
+            self.sbr_elements = vec![None; channels];
+            self.sbr_couplings.clear();
             self.layout = Some(layout);
         }
         let placed: Vec<_> = (blocks.iter().zip(&placements))
             .filter_map(|(block, placement)| Some((block, placement.as_ref()?)))
             .collect();
+        if let (SbrMode::Implicit, Some((block, _))) = (self.sbr, placed.first()) {
+            // "Check for the presence of SBR data in the bitstream payload
+            // prior to decoding" (ISO/IEC 14496-3, clause 1.6.5.3).
+            // Spec reading: the output sampling frequency is decided once,
+            // by the first block, and kept for the stream. The SBR tool
+            // keeps that of a core above 48 kHz, where twice it would exceed
+            // 96 kHz, the highest output of SBR in any level of the High
+            // Efficiency AAC Profile (Table 1.11), as "the down sampled SBR
+            // Tool shall be used when needed to ensure that the output
+            // sample rate does not exceed the maximum allowed sample rate"
+            // (clause 1.6.5.3).
+            self.sbr = match block.sbr.is_empty() {
+                true => SbrMode::Off,
+                false => SbrMode::On {
+                    downsampled: 2 * self.sample_rate > 96_000,
+                },
+            };
+        }
+        let block_samples = self.block_samples();
         let mut output = std::mem::take(&mut self.output);
         output.clear();
-        output.resize(placed.len() * channels * BLOCK_SAMPLES, 0.0);
-        let outputs = output.chunks_exact_mut(channels * BLOCK_SAMPLES);
-        let mut within = true;
+        output.resize(placed.len() * channels * block_samples, 0.0);
+        let outputs = output.chunks_exact_mut(channels * block_samples);
+        let mut result = Ok(true);
         for ((block, placement), output) in placed.into_iter().zip(outputs) {
-            within &= self.decode_block(block, placement, output, channels);
+            result = self.decode_block(block, placement, output, channels);
+            if !matches!(result, Ok(true)) {
+                break;
+            }
         }
         let filterbanks = self
             .filterbanks
             .iter()
             .chain(self.couplings.iter().map(|(_, f)| f));
-        within &= filterbanks.into_iter().all(|f| f.overlap_within(LIMIT));
+        let sbr =
+            (self.sbr_elements.iter().flatten()).chain(self.sbr_couplings.iter().map(|(_, e)| e));
+        let within = filterbanks.into_iter().all(|f| f.overlap_within(LIMIT))
+            && sbr.into_iter().all(|e| e.within(LIMIT));
         self.output = output;
-        if !within {
-            (self.layout, self.filterbanks, self.couplings, self.noise) = before;
-            return Err(Error::invalid(
-                "a raw_data_block() whose samples are out of range",
-            ));
+        let error = match result {
+            Ok(true) if within => return Ok(self.samples()),
+            Ok(_) => Error::invalid("a raw_data_block() whose samples are out of range"),
+            Err(error) => error,
+        };
+        (
+            self.layout,
+            self.filterbanks,
+            self.couplings,
+            self.noise,
+            self.sbr,
+            self.sbr_elements,
+            self.sbr_couplings,
+        ) = before;
+        Err(error)
+    }
+
+    /// The samples of each channel of a block.
+    fn block_samples(&self) -> usize {
+        match self.sbr {
+            SbrMode::On { downsampled: false } => 2 * CORE_SAMPLES,
+            _ => CORE_SAMPLES,
         }
-        Ok(self.samples())
+    }
+
+    /// The sampling frequency of the output.
+    fn output_rate(&self) -> u32 {
+        match self.sbr {
+            SbrMode::On { downsampled: false } => 2 * self.sample_rate,
+            _ => self.sample_rate,
+        }
     }
 
     /// Decodes `block`, whose elements' channels start at `placement` in
@@ -339,7 +439,7 @@ impl Decoder {
         placement: &[Option<usize>],
         output: &mut [f32],
         channels: usize,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         let frequency = self.config.frequency;
         // The spectral coefficients of each channel of each element, those
         // of element i from first[i] on: reconstructed, with their noise
@@ -398,14 +498,13 @@ impl Decoder {
         }
         self.couple_spectra(block, &first, &mut spectra, true);
         // The filterbank of each channel of the output.
-        let mut samples = vec![[0.0; COEFFICIENTS]; channels];
+        let mut core = vec![[0.0; CORE_SAMPLES]; channels];
         for ((element, &first), &c) in block.elements.iter().zip(&first).zip(placement) {
             let Some(c) = c else { continue };
             let streams = streams(element).zip(&spectra[first..]);
             for ((stream, spec), c) in streams.zip(c..) {
                 // The layout placed the element within its channels.
-                let (Some(filterbank), Some(out)) =
-                    (self.filterbanks.get_mut(c), samples.get_mut(c))
+                let (Some(filterbank), Some(out)) = (self.filterbanks.get_mut(c), core.get_mut(c))
                 else {
                     continue;
                 };
@@ -413,8 +512,9 @@ impl Decoder {
                 filterbank.synthesize(spec, info.window_sequence, info.window_shape, out);
             }
         }
-        // Independently switched coupling, in the time domain.
-        for (element, &first) in block.elements.iter().zip(&first) {
+        // Independently switched coupling channels, in the time domain.
+        let mut independent = Vec::new();
+        for (i, (element, &first)) in block.elements.iter().zip(&first).enumerate() {
             let Element::Coupling(coupling) = element else {
                 continue;
             };
@@ -433,7 +533,7 @@ impl Decoder {
                 }
             };
             let info = &coupling.channel.info;
-            let mut out = [0.0; COEFFICIENTS];
+            let mut out = [0.0; CORE_SAMPLES];
             let filterbank = &mut self.couplings[at].1;
             filterbank.synthesize(
                 &spectra[first],
@@ -441,12 +541,23 @@ impl Decoder {
                 info.window_shape,
                 &mut out,
             );
+            independent.push((i, coupling.as_ref(), out.to_vec()));
+        }
+        let mut samples = match self.sbr {
+            SbrMode::On { downsampled } => {
+                self.decode_sbr(block, placement, &core, &mut independent, downsampled)?
+            }
+            _ => core.iter().map(|samples| samples.to_vec()).collect(),
+        };
+        // "The time domain mix of an independently switched CCE is done
+        // after SBR decoding" (ISO/IEC 14496-3, clause 4.5.2.8.2.2).
+        for (_, coupling, out) in &independent {
             for coupled in coupling::coupled(coupling) {
                 let Some(c) = output_channel(block, placement, coupled) else {
                     continue;
                 };
                 let gain = coupling::common_gain(coupling, coupled);
-                for (sample, &x) in samples[c].iter_mut().zip(&out) {
+                for (sample, &x) in samples[c].iter_mut().zip(out) {
                     *sample += gain * x;
                 }
             }
@@ -458,7 +569,73 @@ impl Decoder {
             }
         }
         // Neither infinite nor NaN.
-        samples.iter().flatten().all(|x| x.abs() <= LIMIT)
+        Ok(samples.iter().flatten().all(|x| x.abs() <= LIMIT))
+    }
+
+    /// Decodes the SBR of `block`, whose elements' channels start at
+    /// `placement`, from the core's output `samples` of each channel, and
+    /// `independent`, that of each independently switched coupling
+    /// channel, which it replaces; and returns the output of each channel.
+    fn decode_sbr(
+        &mut self,
+        block: &RawDataBlock<'_>,
+        placement: &[Option<usize>],
+        samples: &[[f64; CORE_SAMPLES]],
+        independent: &mut [(usize, &CouplingChannel, Vec<f64>)],
+        downsampled: bool,
+    ) -> Result<Vec<Vec<f64>>, Error> {
+        let (rate, len) = (self.sample_rate, self.block_samples());
+        let mut output = vec![vec![0.0; len]; samples.len()];
+        for (i, (element, &c)) in block.elements.iter().zip(placement).enumerate() {
+            let Some(c) = c else { continue };
+            let (payload, count) = match element {
+                Element::Single { .. } => (payload(block, i), 1),
+                Element::Pair(_) => (payload(block, i), 2),
+                // "LFE elements are decoded according to standard AAC
+                // procedures but shall be delay adjusted and re-sampled to
+                // match the output sample rate" (ISO/IEC 14496-3, clause
+                // 4.5.2.8.2.2).
+                // Spec reading: they are, through the QMF banks of SBR
+                // with no SBR, as the SBR tool "for pure upsampling"
+                // (clause 4.6.18.5) delays and resamples the other
+                // channels where they carry no SBR data.
+                Element::Lfe { .. } => (None, 1),
+                Element::Coupling(_) => continue,
+            };
+            let (Some(slot), Some(input), Some(out)) = (
+                self.sbr_elements.get_mut(c),
+                samples.get(c..c + count),
+                output.get_mut(c..c + count),
+            ) else {
+                continue;
+            };
+            let sbr = match slot {
+                Some(sbr) if sbr.channels() == count => sbr,
+                _ => slot.insert(sbr::Element::new(count, rate, downsampled)),
+            };
+            let input: Vec<&[f64]> = input.iter().map(|samples| &samples[..]).collect();
+            let mut out: Vec<&mut [f64]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            sbr.decode(payload, &input, &mut out)?;
+        }
+        for (i, coupling, samples) in independent {
+            let at = match (self.sbr_couplings.iter()).position(|(tag, _)| *tag == coupling.tag) {
+                Some(at) => at,
+                None => {
+                    let element = sbr::Element::new(1, rate, downsampled);
+                    self.sbr_couplings.push((coupling.tag, element));
+                    self.sbr_couplings.len() - 1
+                }
+            };
+            let mut out = vec![0.0; len];
+            let sbr = &mut self.sbr_couplings[at].1;
+            sbr.decode(
+                payload(block, *i),
+                &[samples.as_slice()],
+                &mut [out.as_mut_slice()],
+            )?;
+            *samples = out;
+        }
+        Ok(output)
     }
 
     /// Adds the coefficients of `block`'s dependently switched coupling
@@ -496,9 +673,27 @@ impl Decoder {
         Samples {
             samples: &self.output,
             channels: self.layout.as_ref().map_or(0, Layout::channels),
-            sample_rate: self.sample_rate,
+            sample_rate: self.output_rate(),
         }
     }
+}
+
+/// The SBR payload of `block` for its element `i`: that of the first
+/// `fill_element()` after it.
+//
+// Spec gap: "Each AAC SCE, CPE or independently switched CCE shall be
+// succeeded by a corresponding SBR element" (ISO/IEC 14496-3, clause
+// 4.5.2.8.2.2), and the standard says nothing of payloads that follow
+// another element, or of several after one. A payload is taken to be for
+// the element just before its fill_element(), and only the first after an
+// element; others are left alone.
+fn payload<'a>(block: &RawDataBlock<'a>, i: usize) -> Option<sbr::Payload<'a>> {
+    let payload = block.sbr.iter().find(|payload| payload.after == i + 1)?;
+    Some(sbr::Payload {
+        data: block.data(),
+        bits: (payload.bits.start, payload.bits.end),
+        crc: payload.crc,
+    })
 }
 
 /// The channel streams of `element`, in order.

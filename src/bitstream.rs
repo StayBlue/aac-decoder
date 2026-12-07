@@ -13,11 +13,28 @@ pub struct BitReader<'a> {
     data: &'a [u8],
     /// The bits read.
     position: usize,
+    /// The bit after the last it reads.
+    end: usize,
 }
 
 impl<'a> BitReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+        Self {
+            data,
+            position: 0,
+            end: 8 * data.len(),
+        }
+    }
+
+    /// A reader of the bits `bits` of `data`, from the first, counted from
+    /// the start of the slice; none of them past its end.
+    pub fn bits(data: &'a [u8], bits: std::ops::Range<usize>) -> Self {
+        let end = bits.end.min(8 * data.len());
+        Self {
+            data,
+            position: bits.start.min(end),
+            end,
+        }
     }
 
     /// The bits read, from the start of the slice.
@@ -27,7 +44,7 @@ impl<'a> BitReader<'a> {
 
     /// The bits not yet read.
     pub fn remaining(&self) -> usize {
-        8 * self.data.len() - self.position
+        self.end - self.position
     }
 
     /// Reads a field of `bits` bits, at most 32, as an unsigned integer.
@@ -64,14 +81,23 @@ impl<'a> BitReader<'a> {
     /// Skips to the next byte boundary, counted from the start of the slice,
     /// unless the position is on one: `byte_alignment()`.
     pub fn byte_align(&mut self) {
-        // Never past the end, which is on a boundary.
-        self.position = self.position.next_multiple_of(8);
+        self.position = self.position.next_multiple_of(8).min(self.end);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_of_bits_ends_where_it_says() {
+        let data = [0b1011_0011, 0b0101_1100];
+        let mut r = BitReader::bits(&data, 3..10);
+        assert_eq!(r.remaining(), 7);
+        assert_eq!(r.read(7), Ok(0b100_1101));
+        assert_eq!(r.read(1), Err(Error::Truncated));
+        assert_eq!(BitReader::bits(&data, 12..40).remaining(), 4);
+    }
 
     #[test]
     fn reads_fields_across_bytes_most_significant_bit_first() {

@@ -240,12 +240,11 @@ fn decode(path: &Path) -> (Vec<f32>, Tools) {
     (samples, tools)
 }
 
-/// Whether `samples` are within `2^-(K-1) / sqrt(12)` RMS of `reference`,
-/// and within `2^-(K-2)` of it everywhere, for an accuracy of `K` = 20
-/// bits: the measurement of ISO/IEC 14496-26 (clause 7.1.2.2.1), at an
-/// accuracy above the 16 bits it asks of conformance.
-fn agrees(samples: &[f32], reference: &[f32]) -> Result<(), String> {
-    const K: i32 = 20;
+/// Whether `samples` are within `2^-(k-1) / sqrt(12)` RMS of `reference`,
+/// and within `2^-(k-2)` of it everywhere, for an accuracy of `k` bits: the
+/// measurement of ISO/IEC 14496-26 (clause 7.1.2.2.1), which asks 16 bits
+/// of conformance.
+fn agrees(samples: &[f32], reference: &[f32], k: i32) -> Result<(), String> {
     if samples.len() != reference.len() {
         return Err(format!(
             "{} samples against {}",
@@ -260,7 +259,7 @@ fn agrees(samples: &[f32], reference: &[f32]) -> Result<(), String> {
         max = max.max(d.abs());
     }
     let rms = (sum / samples.len() as f64).sqrt();
-    match rms < 2f64.powi(-(K - 1)) / 12f64.sqrt() && max <= 2f64.powi(-(K - 2)) {
+    match rms < 2f64.powi(-(k - 1)) / 12f64.sqrt() && max <= 2f64.powi(-(k - 2)) {
         true => Ok(()),
         false => Err(format!("RMS {rms:e}, largest {max:e}")),
     }
@@ -269,7 +268,7 @@ fn agrees(samples: &[f32], reference: &[f32]) -> Result<(), String> {
 /// ffmpeg's AAC LC of one channel and two, with short windows, TNS, M/S
 /// and intensity stereo, but without noise substitution, whose noise no
 /// two decoders make alike, decodes to the samples that ffmpeg's decoder
-/// and FAAD2's give, from the first.
+/// and FAAD2's give, from the first, within 20 bits.
 #[test]
 #[ignore = "needs ffmpeg and faad"]
 fn ffmpeg_streams_decode_as_ffmpeg_and_faad_decode_them() {
@@ -302,7 +301,7 @@ fn ffmpeg_streams_decode_as_ffmpeg_and_faad_decode_them() {
                     .arg(&aac),
             ));
             for (decoder, reference) in [("ffmpeg", ffmpeg), ("FAAD2", faad)] {
-                if let Err(why) = agrees(&samples, &reference) {
+                if let Err(why) = agrees(&samples, &reference, 20) {
                     panic!("{name}, against {decoder}: {why}; {tools:?}");
                 }
             }
@@ -363,8 +362,44 @@ fn the_first_block_decodes_as_ffmpeg_and_faad_decode_it() {
             .arg(&aac),
     ));
     for (name, reference) in [("ffmpeg", ffmpeg), ("FAAD2", faad)] {
-        if let Err(why) = agrees(&samples, &reference) {
+        if let Err(why) = agrees(&samples, &reference, 20) {
             panic!("against {name}: {why}");
+        }
+    }
+}
+
+/// `fdkaac`'s HE-AAC of one channel and two decodes to the samples that
+/// ffmpeg's decoder gives, from the first, within the 16 bits that ISO/IEC
+/// 14496-26 asks of conformance.
+#[test]
+#[ignore = "needs fdkaac and ffmpeg"]
+fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
+    // FAAD2 is not a reference here: it gives other samples than this
+    // decoder and ffmpeg's in some frames with variable borders, where the
+    // conformance sequences' reference waveforms agree with this decoder.
+    let dir = TempDir::new("he");
+    for (channels, bitrate) in [(1, "32"), (2, "48")] {
+        let wav = dir.0.join(format!("signal-{channels}.wav"));
+        write_signal(&wav, channels);
+        let aac = dir.0.join(format!("{channels}.aac"));
+        run(Command::new("fdkaac")
+            .args(["-S", "-f", "2", "-p", "5", "-b", bitrate, "-o"])
+            .arg(&aac)
+            .arg(&wav));
+        let (samples, _) = decode(&aac);
+        let mut ffmpeg = floats(&output(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&aac)
+                .args(["-f", "f32le", "-"]),
+        ));
+        if channels == 1 {
+            // ffmpeg gives one channel with SBR as two equal ones, as for
+            // parametric stereo.
+            ffmpeg = ffmpeg.chunks_exact(2).map(|pair| pair[0]).collect();
+        }
+        if let Err(why) = agrees(&samples, &ffmpeg, 16) {
+            panic!("{channels} channels, {bitrate} kbit/s: {why}");
         }
     }
 }

@@ -12,21 +12,22 @@ use crate::bitstream::BitReader;
 /// A Huffman codeword: the low `len` bits of `bits`, sent most significant
 /// first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Codeword {
-    bits: u32,
-    len: u32,
+pub(crate) struct Codeword {
+    pub(crate) bits: u32,
+    pub(crate) len: u32,
 }
 
 /// Builds a codebook from `(index, length, codeword)` rows, which must run
 /// over the indexes in order.
-const fn codewords<const N: usize>(rows: [(usize, u32, u32); N]) -> [Codeword; N] {
+pub(crate) const fn codewords<const N: usize>(rows: [(usize, u32, u32); N]) -> [Codeword; N] {
     let mut codewords = [Codeword { bits: 0, len: 0 }; N];
     let mut i = 0;
     while i < N {
         let (index, len, bits) = rows[i];
         assert!(index == i, "row out of order");
-        // Table 18 and Table 20 bound codewords at 19 and 16 bits.
-        assert!(len >= 1 && len <= 19, "length out of range");
+        // Table 18 and Table 20 bound codewords at 19 and 16 bits, and the
+        // Huffman tables of SBR at 20 (ISO/IEC 14496-3, 4.A.6.1).
+        assert!(len >= 1 && len <= 20, "length out of range");
         assert!(bits >> len == 0, "codeword longer than its length");
         codewords[i] = Codeword { bits, len };
         i += 1;
@@ -45,7 +46,9 @@ const LEAF: u16 = 0x8000;
 /// Fails to compile unless the codewords form a complete prefix code, of
 /// which no codeword begins another and every string of bits begins one,
 /// whose tree has a node fewer than it has codewords.
-const fn tree<const C: usize, const N: usize>(codewords: &[Codeword; C]) -> [[u16; 2]; N] {
+pub(crate) const fn tree<const C: usize, const N: usize>(
+    codewords: &[Codeword; C],
+) -> [[u16; 2]; N] {
     assert!(N + 1 == C, "a node fewer than codewords");
     // No child is the root, so a child of 0 is one not yet set.
     let mut nodes = [[0u16; 2]; N];
@@ -87,7 +90,7 @@ const fn tree<const C: usize, const N: usize>(codewords: &[Codeword; C]) -> [[u1
 
 /// Reads a codeword of the code whose [`tree`] is `nodes`, and gives its
 /// index.
-fn decode(r: &mut BitReader<'_>, nodes: &[[u16; 2]]) -> Result<usize, Error> {
+pub(crate) fn decode(r: &mut BitReader<'_>, nodes: &[[u16; 2]]) -> Result<usize, Error> {
     let mut node = 0;
     loop {
         let child = nodes[node][r.read(1)? as usize];
