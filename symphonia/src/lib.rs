@@ -19,7 +19,7 @@
 //! [`CodecRegistry`]: symphonia_core::codecs::registry::CodecRegistry
 
 use aac_decoder::adts::{Frame, Header};
-use aac_decoder::{AudioSpecificConfig, Decoder, Error, Ps, Sbr, Speaker, Unsupported};
+use aac_decoder::{AudioSpecificConfig, Decoder, Error, Ps, Samples, Sbr, Speaker, Unsupported};
 use symphonia_core::audio::sample::SampleFormat;
 use symphonia_core::audio::{
     Audio, AudioBuffer, AudioMut, AudioSpec, Channels, GenericAudioBufferRef, Position,
@@ -64,8 +64,14 @@ const CODEC_INFO: CodecInfo = CodecInfo {
 /// A track whose codec parameters carry extra data, the
 /// `AudioSpecificConfig` that containers such as MP4 and Matroska give,
 /// has packets of one `raw_data_block()` each. A track without it has
-/// packets of one ADTS frame each, whose first header describes the
-/// stream; bytes after the frame are ignored.
+/// packets of one `raw_data_block()` each, of AAC LC at the sampling
+/// frequency of its codec parameters, as a reader of ADTS gives them, or
+/// of one ADTS frame each, whose header describes the stream; bytes after
+/// the frame are ignored. The raw blocks' channels are those of the
+/// channel configuration of as many channels as the track's, 7 for 8.
+/// Where the track gives none, or no configuration has as many, a
+/// `program_config_element()` in the stream gives them, or until one does,
+/// the elements of its first `raw_data_block()`.
 ///
 /// The samples are 32-bit floats at full scale 1.0. Where the stream's
 /// channel configuration names its speakers, the channels are positioned:
@@ -111,9 +117,22 @@ enum Stream {
     /// As `raw_data_block()`s, which the `AudioSpecificConfig` that made
     /// `initial` describes.
     Config { initial: Decoder, decoder: Decoder },
-    /// As ADTS frames, whose first header makes the decoder; with the
-    /// stream that the last frame's header describes.
-    Adts(Option<(AdtsStream, Decoder)>),
+    /// Without an `AudioSpecificConfig`: as ADTS frames, or as
+    /// `raw_data_block()`s of the stream that `raw` decodes, which the
+    /// track's sampling frequency and channels make where it gives them;
+    /// with the decoder of the last packet decoded.
+    Bare {
+        raw: Option<Decoder>,
+        last: Option<Bare>,
+    },
+}
+
+/// The decoder of a track's packets without an `AudioSpecificConfig`, by
+/// their form.
+enum Bare {
+    /// ADTS frames, with the stream that the last frame's header describes.
+    Adts(AdtsStream, Decoder),
+    Raw(Decoder),
 }
 
 /// The fields of an ADTS header that describe the stream: its MPEG
@@ -126,6 +145,33 @@ fn adts_stream(header: &Header) -> AdtsStream {
         header.sample_rate(),
         header.channel_configuration(),
     )
+}
+
+/// Whether `data` starts with the syncword of an ADTS header.
+//
+// Spec reading: a raw_data_block() whose first 12 bits are 1 starts with
+// ID_END (Table 36), and so has no channels to decode: a packet that
+// starts with the syncword is an ADTS frame, or no stream.
+fn is_adts(data: &[u8]) -> bool {
+    matches!(data, [0xFF, second, ..] if second & 0xF0 == 0xF0)
+}
+
+/// The `channelConfiguration` of `channels`: that of as many channels,
+/// where one has them, or 0.
+//
+// Spec gap: Symphonia's channels name no channel configuration, and a
+// reader may position the speakers of one otherwise than this decoder does.
+// The configuration of as many channels (Table 42, and Table 1.23 of
+// ISO/IEC 14496-3) is taken, and of 8, the 7 that ADTS too can give,
+// rather than 12 or 14.
+fn channel_configuration(channels: Option<&Channels>) -> u8 {
+    match channels.map_or(0, Channels::count) {
+        count @ 1..=6 => count as u8,
+        7 => 11,
+        8 => 7,
+        24 => 13,
+        _ => 0,
+    }
 }
 
 /// The profiles of the decoder, each with the tools of those before it.
@@ -157,8 +203,9 @@ fn raise(profile: &mut Option<CodecProfile>, to: CodecProfile) {
 impl AacDecoder {
     /// A decoder of the track that `params` describes.
     ///
-    /// Fails where the codec is not AAC, or where its extra data is not an
-    /// `AudioSpecificConfig` of what this decoder decodes.
+    /// Fails where the codec is not AAC, where its extra data is not an
+    /// `AudioSpecificConfig` of what this decoder decodes, or where it has
+    /// none and a sampling frequency of 0, or above 16 777 215 Hz.
     pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
         if params.codec != CODEC_ID_AAC {
             return Err(SymphoniaError::Unsupported("aac: the codec is not AAC"));
@@ -178,7 +225,17 @@ impl AacDecoder {
                     initial,
                 }
             }
-            None => Stream::Adts(None),
+            None => Stream::Bare {
+                raw: params
+                    .sample_rate
+                    .map(|rate| {
+                        let configuration = channel_configuration(params.channels.as_ref());
+                        Decoder::from_raw(rate, configuration)
+                    })
+                    .transpose()
+                    .map_err(error)?,
+                last: None,
+            },
         };
         params.sample_format = Some(SampleFormat::F32);
         Ok(Self {
@@ -192,39 +249,74 @@ impl AacDecoder {
 
     /// Decodes `data`: a `raw_data_block()`, or an ADTS frame where the
     /// track gives no `AudioSpecificConfig`.
-    fn decode_data(&mut self, data: &[u8]) -> std::result::Result<(), Error> {
-        let (samples, restarted) = match &mut self.stream {
-            Stream::Config { decoder, .. } => (decoder.decode(data)?, false),
-            Stream::Adts(adts) => {
-                let frame = Frame::parse(data)?;
+    fn decode_data(&mut self, data: &[u8]) -> Result<()> {
+        let (buffer, params, profile) = (&mut self.buffer, &mut self.params, self.profile);
+        let mut put =
+            |samples: Samples<'_>, restarted| present(buffer, params, profile, samples, restarted);
+        match &mut self.stream {
+            Stream::Config { decoder, .. } => put(decoder.decode(data).map_err(error)?, false),
+            Stream::Bare { last, .. } if is_adts(data) => {
+                let frame = Frame::parse(data).map_err(error)?;
                 let stream = adts_stream(frame.header());
-                let (last, decoder) =
-                    adts.get_or_insert_with(|| (stream, Decoder::from_adts(frame.header())));
-                let samples = decoder.decode_adts(&frame)?;
-                let restarted = *last != stream;
-                *last = stream;
-                (samples, restarted)
+                match last {
+                    Some(Bare::Adts(last_stream, decoder)) => {
+                        let samples = decoder.decode_adts(&frame).map_err(error)?;
+                        let restarted = *last_stream != stream;
+                        *last_stream = stream;
+                        put(samples, restarted);
+                    }
+                    _ => {
+                        let mut decoder = Decoder::from_adts(frame.header());
+                        put(decoder.decode_adts(&frame).map_err(error)?, last.is_some());
+                        *last = Some(Bare::Adts(stream, decoder));
+                    }
+                }
             }
-        };
-        render(
-            &mut self.buffer,
-            samples.interleaved(),
-            samples.channels(),
-            samples.speakers(),
-            samples.sample_rate(),
-        );
-        self.params.sample_rate = Some(samples.sample_rate());
-        if restarted {
-            self.params.profile = self.profile;
-        }
-        if samples.channels() > 0 {
-            self.params.channels = Some(self.buffer.spec().channels().clone());
-            raise(
-                &mut self.params.profile,
-                profile(samples.sbr(), samples.ps()),
-            );
+            Stream::Bare { raw, last } => match last {
+                Some(Bare::Raw(decoder)) => put(decoder.decode(data).map_err(error)?, false),
+                _ => {
+                    let Some(raw) = raw else {
+                        return Err(SymphoniaError::DecodeError(
+                            "aac: a packet without an ADTS header, in a track without a sampling frequency",
+                        ));
+                    };
+                    let mut decoder = raw.clone();
+                    put(decoder.decode(data).map_err(error)?, last.is_some());
+                    *last = Some(Bare::Raw(decoder));
+                }
+            },
         }
         Ok(())
+    }
+}
+
+/// Puts `samples` in `buffer`, and describes them in `params`: its profile
+/// falls back to `profile`, that of the track, where they `restarted` the
+/// stream.
+fn present(
+    buffer: &mut AudioBuffer<f32>,
+    params: &mut AudioCodecParameters,
+    profile: Option<CodecProfile>,
+    samples: Samples<'_>,
+    restarted: bool,
+) {
+    render(
+        buffer,
+        samples.interleaved(),
+        samples.channels(),
+        samples.speakers(),
+        samples.sample_rate(),
+    );
+    params.sample_rate = Some(samples.sample_rate());
+    if restarted {
+        params.profile = profile;
+    }
+    if samples.channels() > 0 {
+        params.channels = Some(buffer.spec().channels().clone());
+        raise(
+            &mut params.profile,
+            self::profile(samples.sbr(), samples.ps()),
+        );
     }
 }
 
@@ -232,7 +324,7 @@ impl AudioDecoder for AacDecoder {
     fn reset(&mut self) {
         match &mut self.stream {
             Stream::Config { initial, decoder } => *decoder = initial.clone(),
-            Stream::Adts(adts) => *adts = None,
+            Stream::Bare { last, .. } => *last = None,
         }
         self.params.profile = self.profile;
         self.buffer.clear();
@@ -249,7 +341,7 @@ impl AudioDecoder for AacDecoder {
     fn decode_ref(&mut self, packet: &PacketRef<'_>) -> Result<GenericAudioBufferRef<'_>> {
         if let Err(e) = self.decode_data(packet.data) {
             self.buffer.clear();
-            return Err(error(e));
+            return Err(e);
         }
         if self.gapless {
             let frames = self.buffer.frames();
@@ -470,6 +562,19 @@ mod tests {
         params
     }
 
+    /// The codec parameters of AAC without extra data, at `rate` Hz, of
+    /// `channels`, as a reader of ADTS gives them.
+    fn bare(rate: u32, channels: Option<Channels>) -> AudioCodecParameters {
+        let mut params = params(None);
+        params.with_sample_rate(rate);
+        if let Some(channels) = channels {
+            params.with_channels(channels);
+        }
+        params
+    }
+
+    const STEREO: Position = Position::FRONT_LEFT.union(Position::FRONT_RIGHT);
+
     /// An `AudioSpecificConfig` of AAC LC in mono at 48 kHz.
     fn mono_config() -> Vec<u8> {
         bytes("00010 0011 0001 000")
@@ -520,8 +625,90 @@ mod tests {
         let stereo = Position::FRONT_LEFT | Position::FRONT_RIGHT;
         assert_eq!(buffer.spec().channels(), &Channels::Positioned(stereo));
         assert_eq!(buffer.frames(), 1024);
-        // A raw block is not a frame.
-        assert!(decoder.decode_ref(&packet(&stereo_block())).is_err());
+        // Nor is a raw block decoded without the track's sampling
+        // frequency.
+        assert!(matches!(
+            decoder.decode_ref(&packet(&stereo_block())),
+            Err(SymphoniaError::DecodeError(_))
+        ));
+    }
+
+    #[test]
+    fn without_extra_data_raw_blocks_decode_at_the_tracks_rate_and_channels() {
+        let opts = AudioDecoderOptions::default();
+        let stereo = bare(48_000, Some(Channels::Positioned(STEREO)));
+        let mut decoder = AacDecoder::try_new(&stereo, &opts).unwrap();
+        for _ in 0..2 {
+            let buffer = decoder.decode_ref(&packet(&stereo_block())).unwrap();
+            assert_eq!(buffer.spec().channels(), &Channels::Positioned(STEREO));
+            assert_eq!((buffer.spec().rate(), buffer.frames()), (48_000, 1024));
+        }
+        assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_LC));
+        // Whose channels are not given: those of the first block.
+        let mut decoder = AacDecoder::try_new(&bare(48_000, None), &opts).unwrap();
+        let buffer = decoder.decode_ref(&packet(&stereo_block())).unwrap();
+        assert_eq!(buffer.spec().channels(), &Channels::Discrete(2));
+        // Discrete channels give the configuration of as many.
+        let discrete = bare(48_000, Some(Channels::Discrete(2)));
+        let mut decoder = AacDecoder::try_new(&discrete, &opts).unwrap();
+        let buffer = decoder.decode_ref(&packet(&stereo_block())).unwrap();
+        assert_eq!(buffer.spec().channels(), &Channels::Positioned(STEREO));
+        // SBR, which the first block signals.
+        let mono = bare(48_000, Some(Channels::Positioned(Position::FRONT_CENTER)));
+        let mut decoder = AacDecoder::try_new(&mono, &opts).unwrap();
+        let buffer = decoder.decode_ref(&packet(&sbr_block())).unwrap();
+        assert_eq!((buffer.spec().rate(), buffer.frames()), (96_000, 2048));
+        assert_eq!(decoder.codec_params().sample_rate, Some(96_000));
+        assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_HE));
+        // A track of a sampling frequency that no stream has.
+        assert!(AacDecoder::try_new(&bare(0, None), &opts).is_err());
+    }
+
+    #[test]
+    fn without_extra_data_adts_frames_and_raw_blocks_each_start_the_stream() {
+        let opts = AudioDecoderOptions::default();
+        let stereo = bare(48_000, Some(Channels::Positioned(STEREO)));
+        let mut decoder = AacDecoder::try_new(&stereo, &opts).unwrap();
+        // A frame that fails leaves no stream.
+        let mut broken = adts(2, &stereo_block());
+        broken.truncate(9);
+        assert!(decoder.decode_ref(&packet(&broken)).is_err());
+        decoder.decode_ref(&packet(&stereo_block())).unwrap();
+        // A frame of SBR starts its stream, and raises the profile.
+        let buffer = decoder.decode_ref(&packet(&adts(1, &sbr_block()))).unwrap();
+        assert_eq!(buffer.spec().rate(), 96_000);
+        assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_HE));
+        // A raw block starts the track's stream again, without SBR.
+        let buffer = decoder.decode_ref(&packet(&stereo_block())).unwrap();
+        assert_eq!(buffer.spec().rate(), 48_000);
+        assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_LC));
+        // An ADTS frame of a profile it does not decode.
+        let mut main = adts(2, &stereo_block());
+        main[2] &= 0x3F;
+        assert!(matches!(
+            decoder.decode_ref(&packet(&main)),
+            Err(SymphoniaError::Unsupported(_))
+        ));
+        decoder.reset();
+        let buffer = decoder.decode_ref(&packet(&stereo_block())).unwrap();
+        assert_eq!(buffer.frames(), 1024);
+    }
+
+    #[test]
+    fn channels_give_the_configuration_of_as_many() {
+        let configuration = |count| channel_configuration(Some(&Channels::Discrete(count)));
+        let expected = [(1, 1), (2, 2), (6, 6), (7, 11), (8, 7), (9, 0), (24, 13)];
+        for (count, expected) in expected {
+            assert_eq!(configuration(count), expected, "{count}");
+        }
+        assert_eq!(channel_configuration(None), 0);
+        let side = Position::FRONT_LEFT
+            | Position::FRONT_RIGHT
+            | Position::FRONT_CENTER
+            | Position::SIDE_LEFT
+            | Position::SIDE_RIGHT
+            | Position::LFE1;
+        assert_eq!(channel_configuration(Some(&Channels::Positioned(side))), 6);
     }
 
     #[test]
