@@ -87,6 +87,7 @@ pub use program_config::{ChannelElement, ProgramConfig};
 #[cfg(feature = "unstable")]
 #[doc(hidden)]
 pub mod internals {
+    pub use crate::crc::crc16;
     pub use crate::raw_data_block::ics::{
         ChannelStream, Codebook, IcsInfo, Tns, TnsFilter, TnsWindow, WindowSequence, WindowShape,
     };
