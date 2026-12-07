@@ -46,3 +46,10 @@ path = "fuzz_targets/decoder.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "configured_decoder"
+path = "fuzz_targets/configured_decoder.rs"
+test = false
+doc = false
+bench = false
