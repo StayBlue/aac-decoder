@@ -15,7 +15,9 @@
 //! - frames of the Audio Data Transport Stream (ADTS), each of which
 //!   describes the stream in its header: see [`adts`];
 //! - `raw_data_block()`s, as a container carries them, with the
-//!   [`AudioSpecificConfig`] that the container gives beside them.
+//!   [`AudioSpecificConfig`] that the container gives beside them, or with
+//!   only a sampling frequency and a channel configuration where none
+//!   describes them: see [`Decoder::from_raw`].
 //!
 //! The data is untrusted: on any input, it returns what it holds or an
 //! [`Error`], and never panics.

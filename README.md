@@ -2,7 +2,7 @@
 
 A decoder of AAC-LC, HE-AAC (SBR) and HE-AAC v2 (SBR and parametric stereo) to 32-bit float PCM, written in Rust. It is implemented from the ISO/IEC 13818-7 and 14496-3 standards alone, and tested against the conformance streams of ISO/IEC 14496-26.
 
-It reads ADTS frames, or raw AAC packets with the `AudioSpecificConfig` that a container such as MP4 gives. Reading containers is left to the caller. The input is treated as untrusted: the decoder returns samples or an error, and never panics.
+It reads ADTS frames, or raw AAC packets with the `AudioSpecificConfig` that a container such as MP4 gives, or with only their sampling frequency and channel configuration where none describes them. Reading containers is left to the caller. The input is treated as untrusted: the decoder returns samples or an error, and never panics.
 
 ## Usage
 

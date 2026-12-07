@@ -3,9 +3,10 @@
 
 //! Decodes `raw_data_block()`s from any data: its first byte chooses the
 //! `AudioSpecificConfig()` of AAC LC they are decoded with, its sampling
-//! frequency and channel configuration, and the rest are blocks, each after
-//! two bytes of its length, big-endian. The configuration does not say
-//! whether the stream carries SBR, so the first block decides it.
+//! frequency and channel configuration, or channel configuration 0 without
+//! a configuration, and the rest are blocks, each after two bytes of its
+//! length, big-endian. Neither says whether the stream carries SBR, so the
+//! first block decides it.
 
 #![no_main]
 
@@ -17,12 +18,16 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // audioObjectType 2, samplingFrequencyIndex 0 to 11,
-    // channelConfiguration 1 to 7, and a GASpecificConfig() of three zeros.
+    // channelConfiguration 1 to 7, and a GASpecificConfig() of three zeros;
+    // or 0, without a configuration, at its sampling frequency.
     let index = u16::from(choice & 0xF) % 12;
-    let configuration = u16::from(choice >> 4) % 7 + 1;
-    let config = (2 << 11) | (index << 7) | (configuration << 3);
+    let configuration = u16::from(choice >> 4) % 8;
+    let config = (2 << 11) | (index << 7) | (configuration.max(1) << 3);
     let config = AudioSpecificConfig::parse(&config.to_be_bytes()).unwrap();
-    let mut decoder = Decoder::new(&config);
+    let mut decoder = match configuration {
+        0 => Decoder::from_raw(config.sample_rate(), 0).unwrap(),
+        _ => Decoder::new(&config),
+    };
     while let Some((len, after)) = rest.split_first_chunk::<2>() {
         let len = usize::from(u16::from_be_bytes(*len));
         let (block, after) = after.split_at(len.min(after.len()));
@@ -30,7 +35,9 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(samples) = decoder.decode(block) {
             // A single channel with SBR gives two.
             let channels = samples.channels();
-            assert!(channels == config.channels() || (config.channels(), channels) == (1, 2));
+            if configuration != 0 {
+                assert!(channels == config.channels() || (config.channels(), channels) == (1, 2));
+            }
             // SBR doubles the sampling frequency, and the samples, or keeps
             // both.
             let rate = samples.sample_rate();

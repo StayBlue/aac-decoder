@@ -59,7 +59,8 @@ pub const BLOCK_SAMPLES: usize = COEFFICIENTS;
 ///
 /// A stream of MPEG-4 audio in ADTS frames of channel configuration 0 gives
 /// no samples until a `program_config_element()` gives its channels; one of
-/// MPEG-2 AAC takes the channels of its first `raw_data_block()` until then.
+/// MPEG-2 AAC, or one [without a configuration](Self::from_raw), takes the
+/// channels of its first `raw_data_block()` until then.
 ///
 /// The samples are within half of `f32::MAX` of zero. A block whose
 /// samples, or those it leaves for the next block to overlap, would not be
@@ -78,6 +79,9 @@ pub struct Decoder {
     /// Whether a `program_config_element()` in the stream gives its
     /// channels: in ADTS of channel configuration 0.
     program_configs: bool,
+    /// Whether, until a `program_config_element()` gives the channels, the
+    /// first block's elements give them.
+    implicit_layout: bool,
     /// The fields of the ADTS headers that describe the stream.
     adts: Option<AdtsStream>,
     /// The filterbank of each channel of the layout.
@@ -252,7 +256,7 @@ impl Decoder {
         // replace, or has its elements.
         let layout = Layout::configuration(u32::from(stream.channel_configuration));
         let program_configs = layout.is_none();
-        Self::with(
+        let mut decoder = Self::with(
             Config {
                 frequency: SamplingFrequency::for_rate(stream.sample_rate),
             },
@@ -260,7 +264,68 @@ impl Decoder {
             layout,
             program_configs,
             Some(stream),
-        )
+        );
+        // Spec reading: before the first program_config_element() of ADTS
+        // of channel configuration 0, the implicit channel mapping (clause
+        // 8.5.3.3) is taken for MPEG-2 AAC, which MPEG-4 audio does not
+        // permit (ISO/IEC 14496-3, clause 4.5.1.2.1.3). Its informative ADTS
+        // clause says so: "An MPEG-4 ADTS decoder should not generate any
+        // output until it received a program_config_element(), while an
+        // MPEG-2 ADTS decoder may assume an implicit channel configuration"
+        // (clause 1.A.4.3).
+        decoder.implicit_layout = !stream.mpeg4;
+        decoder
+    }
+
+    /// A decoder of the `raw_data_block()`s of a stream of AAC LC at
+    /// `sample_rate` Hz, of channel configuration `channel_configuration`,
+    /// where no [`AudioSpecificConfig`] describes it: for example those of
+    /// ADTS frames whose headers a demuxer has removed.
+    ///
+    /// The channel configuration is one that ISO/IEC 14496-3 lists, 1 to 7
+    /// or 11 to 14, or 0. Of 0, a `program_config_element()` in the stream
+    /// gives the channels, and until one does, the elements of the first
+    /// block give them, in the order received. As in ADTS, the first block
+    /// says whether the stream carries SBR.
+    ///
+    /// Fails with [`Error::Invalid`] for a `sample_rate` of 0, or above the
+    /// 16 777 215 Hz that an [`AudioSpecificConfig`] can give, and for a
+    /// reserved channel configuration.
+    pub fn from_raw(sample_rate: u32, channel_configuration: u8) -> Result<Self, Error> {
+        // Spec gap: nothing bounds the sampling frequency of a stream that
+        // no configuration describes. That of an AudioSpecificConfig, whose
+        // samplingFrequency has 24 bits (ISO/IEC 14496-3, Table 1.19), is
+        // taken.
+        if !(1..=0xFF_FFFF).contains(&sample_rate) {
+            return Err(Error::invalid(
+                "a sampling frequency outside 1 to 2^24 - 1 Hz",
+            ));
+        }
+        let layout = match channel_configuration {
+            0 => None,
+            configuration => Some(
+                Layout::configuration(u32::from(configuration))
+                    .ok_or(Error::invalid("a reserved channelConfiguration"))?,
+            ),
+        };
+        let program_configs = layout.is_none();
+        let mut decoder = Self::with(
+            Config {
+                frequency: SamplingFrequency::for_rate(sample_rate),
+            },
+            sample_rate,
+            layout,
+            program_configs,
+            None,
+        );
+        // Spec gap: without an ADTS header's ID, or an AudioSpecificConfig,
+        // the stream may be of MPEG-2 AAC or of MPEG-4 audio. Before its
+        // first program_config_element(), the implicit channel mapping that
+        // MPEG-2 AAC permits (clause 8.5.3.3) is taken, rather than no
+        // output, as MPEG-4 audio has it (ISO/IEC 14496-3, clause
+        // 1.A.4.3): a stream that carries none still decodes.
+        decoder.implicit_layout = true;
+        Ok(decoder)
     }
 
     fn with(
@@ -276,6 +341,7 @@ impl Decoder {
             sample_rate,
             layout,
             program_configs,
+            implicit_layout: false,
             adts,
             filterbanks: vec![Filterbank::default(); channels],
             couplings: Vec::new(),
@@ -357,16 +423,8 @@ impl Decoder {
                     targets(block, coupling)?;
                 }
             }
-            if layout.is_none() && self.adts.is_some_and(|adts| !adts.mpeg4) {
-                // Spec reading: before the first program_config_element()
-                // of ADTS of channel configuration 0, the implicit channel
-                // mapping (clause 8.5.3.3) is taken for MPEG-2 AAC, which
-                // MPEG-4 audio does not permit (ISO/IEC 14496-3, clause
-                // 4.5.1.2.1.3). Its informative ADTS clause says so: "An
-                // MPEG-4 ADTS decoder should not generate any output until
-                // it received a program_config_element(), while an MPEG-2
-                // ADTS decoder may assume an implicit channel
-                // configuration" (clause 1.A.4.3).
+            if layout.is_none() && self.implicit_layout {
+                // The implicit channel mapping (clause 8.5.3.3).
                 layout = Some(Layout::implicit(block));
             }
             placements.push(match &layout {
@@ -1172,6 +1230,63 @@ mod tests {
             // A program does not name its speakers by a configuration.
             assert_eq!(samples.speakers(), None);
         }
+    }
+
+    #[test]
+    fn without_a_configuration_a_stream_decodes_from_its_rate_and_channels() {
+        let first = block(&[sce(0, &pair(1, -1))]);
+        let mut configured = Decoder::new(&mono());
+        let expected = configured.decode(&first).unwrap().interleaved().to_vec();
+        let mut decoder = Decoder::from_raw(48_000, 1).unwrap();
+        let samples = decoder.decode(&first).unwrap();
+        assert_eq!(samples.speakers(), Some(&[Speaker::FrontCenter][..]));
+        assert_eq!(samples.interleaved(), expected);
+        // The first block says whether the stream carries SBR.
+        let mut decoder = Decoder::from_raw(24_000, 1).unwrap();
+        let sbr = block(&[sce(0, SILENT), "110 0001 1101 0000 ".to_owned()]);
+        let samples = decoder.decode(&sbr).unwrap();
+        assert_eq!((samples.channels(), samples.sample_rate()), (2, 48_000));
+        assert!(samples.sbr());
+    }
+
+    #[test]
+    fn without_a_configuration_or_a_program_the_first_block_gives_the_channels() {
+        let pce = "101 0000 01 0011 0001 0000 0000 00 000 0000 0 0 0 0 0000 000000 00000000 ";
+        let mut decoder = Decoder::from_raw(48_000, 0).unwrap();
+        let samples = decoder.decode(&block(&[sce(3, SILENT)])).unwrap();
+        assert_eq!((samples.channels(), samples.len()), (1, BLOCK_SAMPLES));
+        assert_eq!(samples.speakers(), None);
+        // A program in the first block gives them.
+        let mut decoder = Decoder::from_raw(48_000, 0).unwrap();
+        let with = block(&[pce.to_owned(), sce(0, SILENT)]);
+        assert_eq!(decoder.decode(&with).unwrap().channels(), 1);
+        assert!(decoder.decode(&block(&[sce(1, SILENT)])).is_err());
+    }
+
+    #[test]
+    fn without_a_configuration_rates_and_configurations_are_checked() {
+        for (rate, configuration) in [
+            (0, 1),
+            (1 << 24, 1),
+            (u32::MAX, 1),
+            (48_000, 8),
+            (48_000, 15),
+        ] {
+            assert!(
+                matches!(
+                    Decoder::from_raw(rate, configuration),
+                    Err(Error::Invalid(_))
+                ),
+                "{rate} {configuration}"
+            );
+        }
+        for configuration in [0, 1, 7, 11, 14] {
+            assert!(Decoder::from_raw((1 << 24) - 1, configuration).is_ok());
+        }
+        // The highest rate, with SBR.
+        let mut decoder = Decoder::from_raw((1 << 24) - 1, 1).unwrap();
+        let sbr = block(&[sce(0, SILENT), "110 0001 1101 0000 ".to_owned()]);
+        let _ = decoder.decode(&sbr);
     }
 
     #[test]
