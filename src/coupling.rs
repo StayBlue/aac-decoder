@@ -82,7 +82,7 @@ fn cc_gain(coupling: &CouplingChannel, gain_element: i32) -> f64 {
     // 13818-7: `cc_scale^gain_element`), which makes a gain above 0 raise
     // the channel; the gain is taken as `cc_scale^-gain`, which lowers it,
     // as the al07 sequences' reference waveforms need: with the standards'
-    // sign, they differ by up to 0.16 of full scale, in the same test.
+    // sign, they differ by up to 1.03 of full scale, in the same test.
     let (cc_sign, gain) = match coupling.gain_element_sign {
         true if gain_element & 1 == 1 => (-1.0, gain_element >> 1),
         true => (1.0, gain_element >> 1),
