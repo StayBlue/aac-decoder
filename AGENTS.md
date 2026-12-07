@@ -167,3 +167,25 @@ description names only what callers get.
 
 *User, 2026-12-06, from chelys's entry: the wording was proposed by the agent
 and approved by the user.*
+
+## Symphonia adapter
+
+The `aac-decoder-symphonia` crate, in this repository's workspace,
+implements symphonia-core's `AudioDecoder` and `RegisterableAudioDecoder`
+for aac-decoder's `Decoder`, so that Symphonia's codec registry can decode
+with it.
+
+- It uses only aac-decoder's public API, and aac-decoder does not depend on
+  Symphonia.
+- For it, symphonia-core may be read where it defines the API the adapter
+  uses: its public traits, types and constants, and their documentation.
+  Its DSP code, and Symphonia's codecs and format readers, stay under
+  "Clean room".
+- Its tests build their packets themselves, as the conformance tests do.
+  Symphonia's codecs and format readers are not linked into them, and run
+  only as separate programs, as black boxes.
+- It has its own version, released from its own `aac-decoder-symphonia-v*`
+  tags with its own changelog, apart from aac-decoder's.
+
+*User, 2026-12-07, when the Symphonia adapter was decided: the wording was
+proposed by the agent and approved by the user.*
