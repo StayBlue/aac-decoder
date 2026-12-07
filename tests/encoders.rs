@@ -401,3 +401,98 @@ fn fdkaac_he_streams_decode_as_ffmpeg_decodes_them() {
         }
     }
 }
+
+/// The samples that ffmpeg's decoder and FAAD2's give of the ADTS stream at
+/// `path`, by name.
+fn oracles(path: &Path) -> [(&'static str, Vec<f32>); 2] {
+    let ffmpeg = floats(&output(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-f", "f32le", "-"]),
+    ));
+    let faad = floats(&output(
+        Command::new("faad")
+            .args(["-q", "-w", "-f", "2", "-b", "4"])
+            .arg(path),
+    ));
+    [("ffmpeg", ffmpeg), ("FAAD2", faad)]
+}
+
+/// The ADTS stream `data` of one block a frame and no CRCs, with each frame
+/// changed by `change`, which is given its header's 7 bytes and its block.
+fn changed(data: &[u8], change: impl Fn(&mut Vec<u8>, &mut Vec<u8>)) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let length = Frame::parse(rest).unwrap().header().frame_length();
+        let (mut header, mut block) = (rest[..7].to_vec(), rest[7..length].to_vec());
+        assert_eq!(header[1] & 1, 1, "without CRCs");
+        change(&mut header, &mut block);
+        out.extend(header);
+        out.extend(block);
+        rest = &rest[length..];
+    }
+    out
+}
+
+/// Encodes the stereo test signal with ffmpeg's encoder at `bitrate`, with
+/// noise substitution where `pns`, into `dir`.
+fn ffmpeg_stream(dir: &Path, bitrate: &str, pns: bool) -> PathBuf {
+    let wav = dir.join("signal.wav");
+    test_signal(&wav);
+    let aac = dir.join("stream.aac");
+    run(Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&wav)
+        .args(["-c:a", "aac", "-b:a", bitrate])
+        .args(["-aac_pns", if pns { "1" } else { "0" }])
+        .args(["-f", "adts"])
+        .arg(&aac));
+    aac
+}
+
+/// Bytes after the block of each ADTS frame, which `aac_frame_length`
+/// counts, are ignored by ffmpeg's decoder and FAAD2's: they give the
+/// samples that they give without them, as this decoder does.
+#[test]
+#[ignore = "needs ffmpeg and faad"]
+fn ffmpeg_and_faad_ignore_bytes_after_a_block() {
+    let dir = TempDir::new("after");
+    let aac = ffmpeg_stream(&dir.0, "128k", false);
+    let longer = dir.0.join("longer.aac");
+    let data = changed(&std::fs::read(&aac).unwrap(), |header, block| {
+        block.extend([0, 0]);
+        let length = 7 + block.len();
+        header[3] = header[3] & 0xfc | (length >> 11) as u8;
+        header[4] = (length >> 3) as u8;
+        header[5] = header[5] & 0x1f | (length << 5) as u8;
+    });
+    std::fs::write(&longer, data).unwrap();
+    assert_eq!(decode(&longer).0, decode(&aac).0);
+    for ((name, reference), (_, samples)) in oracles(&aac).into_iter().zip(oracles(&longer)) {
+        assert!(samples == reference, "{name}");
+    }
+}
+
+/// ffmpeg's decoder and FAAD2's decode noise substitution in ADTS frames
+/// marked as of MPEG-2 AAC (`ID` 1), whose ISO/IEC 13818-7 reserves its
+/// codebook: they give the samples that they give of the frames marked as
+/// of MPEG-4 audio, as this decoder does.
+#[test]
+#[ignore = "needs ffmpeg and faad"]
+fn ffmpeg_and_faad_decode_noise_in_mpeg2_streams() {
+    let dir = TempDir::new("mpeg2");
+    let aac = ffmpeg_stream(&dir.0, "32k", true);
+    assert!(read(&aac).noise, "the stream substitutes noise");
+    let mpeg2 = dir.0.join("mpeg2.aac");
+    let data = changed(&std::fs::read(&aac).unwrap(), |header, _| {
+        assert_eq!(header[1] & 0x08, 0, "of MPEG-4 audio");
+        header[1] |= 0x08;
+    });
+    std::fs::write(&mpeg2, data).unwrap();
+    assert_eq!(decode(&mpeg2).0, decode(&aac).0);
+    for ((name, reference), (_, samples)) in oracles(&aac).into_iter().zip(oracles(&mpeg2)) {
+        assert!(samples == reference, "{name}");
+    }
+}

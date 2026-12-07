@@ -452,6 +452,9 @@ impl ChannelStream {
                 // neither says what a decoder of an MPEG-2 stream, such as
                 // ADTS of ID 1, does with 13. It is read as NOISE_HCB, the
                 // only meaning that either standard gives it, in any stream.
+                // Settled by decoding with ffmpeg and FAAD2 (black box): both
+                // decode noise in ADTS frames of ID 1 as in those of ID 0;
+                // the test is `ffmpeg_and_faad_decode_noise_in_mpeg2_streams`.
                 if sect_cb.number() == 12 {
                     return Err(Error::invalid("a reserved sect_cb"));
                 }

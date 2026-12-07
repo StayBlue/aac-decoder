@@ -526,6 +526,9 @@ pub fn adts_blocks<'a>(frame: &Frame<'a>) -> Result<Vec<RawDataBlock<'a>>, Error
     // whose bytes end where aac_frame_length, or a raw_data_block_position,
     // says, but the standard does not say what a decoder does with bytes
     // between the two. They are ignored, as the frame delimits the block.
+    // Settled by decoding with ffmpeg and FAAD2 (black box): both give the
+    // samples of frames as they give them without such bytes; the test is
+    // `ffmpeg_and_faad_ignore_bytes_after_a_block`.
     match frame.raw_data_blocks() {
         RawDataBlocks::Single { block, crc_check } => {
             // adts_error_check() protects the header first.

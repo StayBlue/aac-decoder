@@ -12,6 +12,13 @@ evidence, references and test streams were taken with.
   `the_first_block_decodes_as_ffmpeg_and_faad_decode_it` in
   `tests/encoders.rs`: what the first window sequence overlaps, in
   `src/filterbank/mod.rs`.
+- ffmpeg n9.1 and FAAD2 2.11.4, in
+  `ffmpeg_and_faad_ignore_bytes_after_a_block` in `tests/encoders.rs`:
+  bytes after a block within an ADTS frame, in
+  `src/raw_data_block/mod.rs`.
+- ffmpeg n9.1 and FAAD2 2.11.4, in
+  `ffmpeg_and_faad_decode_noise_in_mpeg2_streams` in `tests/encoders.rs`:
+  noise substitution in MPEG-2 streams, in `src/raw_data_block/ics.rs`.
 
 ## Decoders as references
 
