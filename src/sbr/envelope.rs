@@ -75,7 +75,7 @@ impl Scalefactors {
                 0 => (previous.env, previous.high),
                 _ => (env[l - 1], grid.high(l - 1)),
             };
-            for k in 0..bands {
+            for (k, &sent) in sent.iter().enumerate() {
                 // The band of the envelope before at band k's frequency.
                 let i = if high == before_high {
                     k
@@ -94,7 +94,7 @@ impl Scalefactors {
                 // band of the same index, by the frame before's resolution,
                 // and from 0 beyond its bands, as before the first frame.
                 let before = before.get(i).copied().unwrap_or(0);
-                env[l][k] = before.saturating_add(delta * sent[k]);
+                env[l][k] = before.saturating_add(delta * sent);
             }
         }
         let mut noise = [[0; MAX_NOISE_BANDS]; MAX_NOISE_FLOORS];

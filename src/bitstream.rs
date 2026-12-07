@@ -58,7 +58,7 @@ impl<'a> BitReader<'a> {
         let first = self.position / 8;
         let end = (self.position + bits).div_ceil(8);
         let loaded =
-            (self.data[first..end].iter()).fold(0u64, |word, &byte| word << 8 | u64::from(byte));
+            (self.data[first..end].iter()).fold(0u64, |word, &byte| (word << 8) | u64::from(byte));
         let shift = 8 * (end - first) - self.position % 8 - bits;
         self.position += bits;
         Ok(((loaded >> shift) & ((1 << bits) - 1)) as u32)

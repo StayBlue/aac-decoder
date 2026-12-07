@@ -318,7 +318,7 @@ fn bytes(digits: &str) -> Vec<u8> {
         .map(|b| b - b'0')
         .collect();
     (bits.chunks(8))
-        .map(|byte| (0..8).fold(0, |a, i| a << 1 | byte.get(i).copied().unwrap_or(0)))
+        .map(|byte| (0..8).fold(0, |a, i| (a << 1) | byte.get(i).copied().unwrap_or(0)))
         .collect()
 }
 

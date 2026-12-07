@@ -147,7 +147,11 @@ pub(crate) mod tests {
             .map(|c| c - b'0')
             .collect();
         (bits.chunks(8))
-            .map(|chunk| (0..8).fold(0, |byte, i| byte << 1 | chunk.get(i).copied().unwrap_or(0)))
+            .map(|chunk| {
+                (0..8).fold(0, |byte, i| {
+                    (byte << 1) | chunk.get(i).copied().unwrap_or(0)
+                })
+            })
             .collect()
     }
 

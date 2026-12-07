@@ -218,7 +218,7 @@ impl<'a> RawDataBlock<'a> {
                 // syntactic element".
                 let tag = r.clone().read(4)?;
                 let seen = &mut tags[id as usize];
-                if *seen & 1 << tag != 0 {
+                if *seen & (1 << tag) != 0 {
                     return Err(Error::invalid(
                         "an element_instance_tag repeated in a block",
                     ));

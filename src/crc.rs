@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(crc10(message.into_iter().chain(check)), 0);
         let generator = (0..11)
             .rev()
-            .map(|i| ((1 << 10 | GENERATOR_10) >> i) & 1 == 1);
+            .map(|i| (((1 << 10) | GENERATOR_10) >> i) & 1 == 1);
         assert_eq!(crc10(generator), 0);
         assert_eq!(crc10([true]), GENERATOR_10);
     }

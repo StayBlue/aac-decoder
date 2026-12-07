@@ -93,7 +93,7 @@ fn coefficients(filter: &TnsFilter, order: usize, coef_res: u8) -> [f64; MAX_TNS
         // Conversion to a signed integer: the sign bit set fills the bits
         // above it, as sgn_mask and neg_mask do.
         let coef = i32::from(coef);
-        let tmp = match coef & 1 << (bits - 1) != 0 {
+        let tmp = match coef & (1 << (bits - 1)) != 0 {
             true => coef - (1 << bits),
             false => coef,
         };

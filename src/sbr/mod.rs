@@ -236,7 +236,7 @@ impl Element {
             // `sbr_sequences_decode_to_their_reference_waveforms`.
             let start = r.position();
             let protected =
-                (start..payload.bits.1).map(|i| payload.data[i / 8] >> (7 - i % 8) & 1 == 1);
+                (start..payload.bits.1).map(|i| (payload.data[i / 8] >> (7 - i % 8)) & 1 == 1);
             // Spec gap: nor does it say what a decoder does where the CRC
             // does not match. As with those of ADTS, the block is an error.
             if crc10(protected) != sent {
