@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.2
 
 - The channels of a stream whose `program_config_element()`, or whose
   first `raw_data_block()`, places their speakers are positioned, rather

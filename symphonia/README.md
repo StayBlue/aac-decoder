@@ -8,7 +8,7 @@ It decodes the packets of AAC tracks that Symphonia's format readers give: `raw_
 
 ```toml
 [dependencies]
-aac-decoder-symphonia = "0.0.1"
+aac-decoder-symphonia = "0.0.2"
 ```
 
 Register the decoder ahead of any other decoder of AAC:
